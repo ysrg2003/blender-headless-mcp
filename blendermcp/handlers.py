@@ -1197,7 +1197,32 @@ def camera_move(camera: str, to_location: list[float], start_frame: int, end_fra
                 from_location: list[float] | None = None, easing: str = "EASE_IN_OUT",
                 to_rotation_deg: list[float] | None = None) -> dict:
     """Dolly / truck / pedestal / push-in: move the camera between two points over a frame range (optionally also
-    rotate it)."""
+    rotate it).
+
+    camera: camera object name. to_location: [x, y, z] in metres (world space). from_location: optional
+    explicit start pose; omit to continue from wherever the camera is at start_frame. to_rotation_deg:
+    optional [tilt, pan, roll] in degrees keyframed at the end (pan = y euler for cameras looking down -Z).
+    start_frame/end_frame: keyframe times. easing: EASE_IN_OUT (cinematic default), EASE_IN, EASE_OUT or
+    LINEAR (constant speed). Example - slow push-in over 4s at 24fps:
+    camera_move(camera="Cam", from_location=[0, -6, 1.5], to_location=[0, -3, 1.2], start_frame=1,
+                end_frame=96)""")
+
+s = s.replace(Turn a still photo + depth map (from the estimate_depth tool) into a parallax scene: a subdivided plane
+    textured with the photo, vertices pulled toward the camera by depth. Add camera_move/camera_orbit for a
+    cinematic fly-through. grid = mesh resolution across the width; margin enlarges the plane beyond the frame so
+    small camera moves never show the edges; depth_scale is relative to plane_height.,
+Turn a still photo + depth map (from the estimate_depth tool) into a parallax scene: a subdivided plane
+    textured with the photo, vertices pulled toward the camera by depth. Add camera_move/camera_orbit for a
+    cinematic fly-through, or use the photo_flythrough host tool which does everything including QA.
+
+    grid: mesh resolution across the width (160-240 is plenty; vertex count grows quadratically).
+    depth_scale: max displacement toward the camera, relative to plane_height (0.3 subtle, 0.5 strong
+    parallax; higher starts to tear geometry at depth edges). plane_height: world height of the photo in
+    metres (camera distance is derived from it and lens). margin: plane enlargement factor beyond the frame
+    (1.1 covers gentle moves, 2.0+ covers aggressive push/pan; the extra band MIRROR-folds the photo's edge
+    content so it reads naturally instead of streaking). lens: mm, 50 = natural.
+    The result includes camera_envelope: the safe camera-movement limits for this scene (prevention layer;
+    see README). Keep poses inside it and the margin fold never enters the central frame.
     c = _obj(camera)
     if from_location is not None:
         c.location = from_location
@@ -1292,7 +1317,10 @@ def camera_cut(camera: str, frame: int) -> dict:
 
 
 def camera_shake(camera: str, strength: float = 0.03, speed: float = 8.0) -> dict:
-    """Handheld shake: noise on camera location and rotation."""
+    """Handheld shake: gentle noise on camera location and rotation for a professional float (removes the
+    rail-zoom feel of pure keyframed moves). strength: metres/degrees of wobble (0.01 subtle, 0.03
+    noticeable). speed: noise evolution rate (2-4 slow drift, 8+ jittery). Example:
+    camera_shake(camera="Cam", strength=0.012, speed=3)"""
     add_noise(camera, "location", strength, 100.0 / max(speed, 0.1))
     add_noise(camera, "rotation_euler", strength * 0.2, 100.0 / max(speed, 0.1))
     return {"camera": camera, "strength": strength}
@@ -1336,7 +1364,10 @@ def render_settings(engine: str = "CYCLES", samples: int = 32, denoise: bool = T
 
 
 def render_frame(path: str, frame: int | None = None, engine: str | None = None, samples: int | None = None) -> dict:
-    """Render one still image (png, or jpg by extension)."""
+    """Render one still image (png, or jpg by extension). path: output file. frame: scene frame to render
+    (omit = current). engine/samples: override for this render (CYCLES works headless on CPU; EEVEE needs a
+    GPU; Workbench is instant). Use it for probe stills before committing to render_animation, or call
+    validate_frames to probe + artifact-check in one go."""
     sc = _scene()
     if engine:
         render_settings(engine, samples or 16)
@@ -1360,7 +1391,10 @@ def render_frame(path: str, frame: int | None = None, engine: str | None = None,
 def render_animation(path: str, frame_start: int | None = None, frame_end: int | None = None,
                      engine: str | None = None, samples: int | None = None, quality: str = "MEDIUM") -> dict:
     """Render the frame range to an H.264 .mp4 (quality: LOWEST, LOW, MEDIUM, HIGH, PERC_LOSSLESS). Cycles can take
-    a long time; use WORKBENCH or low samples for previews."""
+    a long time; use WORKBENCH or low samples for previews. path: output .mp4. frame_start/frame_end: render
+    a sub-range (chunks can be concatenated with ffmpeg -f concat -c copy). For camera paths over a
+    photo_to_scene build, prefer photo_flythrough, which validates probes before and spot-checks the encoded
+    mp4 after rendering; or run validate_frames on keyframes first yourself."""
     sc = _scene()
     if engine:
         render_settings(engine, samples or 16)
