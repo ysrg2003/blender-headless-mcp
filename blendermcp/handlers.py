@@ -1699,7 +1699,7 @@ def blender_version() -> dict:
 # ----------------------------------------------------------------------------- scene builders (real 3D sets)
 
 def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_scale=4.0, bump=0.0,
-                  noise_wave=0.0, coord="Generated", mute: float = 0.0):
+                  noise_wave=0.0, coord="Generated", mute: float = 0.0, tint=None):
     """Principled material with an optional image texture (Mapping-scaled) and bump. coord: 'Generated'
     (0-1 over the object's bbox - right for terrain/water) or 'Object' (local metres, undistorted by
     object scale - right for buildings and parts). mute: 0-1 desaturates/darkens the texture toward a
@@ -1725,14 +1725,30 @@ def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_sca
         mapn.inputs["Scale"].default_value = (tex_scale, tex_scale, tex_scale)
         nt.links.new(coord.outputs["Object" if coord == "Object" else "Generated"], mapn.inputs["Vector"])
         nt.links.new(mapn.outputs["Vector"], tex.inputs["Vector"])
+        src = tex.outputs["Color"]
         if mute > 0.0:
             hs = nt.nodes.new("ShaderNodeHueSaturation")
             hs.inputs["Saturation"].default_value = max(0.05, 1.0 - mute)
             hs.inputs["Value"].default_value = max(0.3, 1.0 - mute * 0.5)
-            nt.links.new(tex.outputs["Color"], hs.inputs["Color"])
-            nt.links.new(hs.outputs["Color"], bsdf.inputs["Base Color"])
-        else:
-            nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+            nt.links.new(src, hs.inputs["Color"])
+            src = hs.outputs["Color"]
+        if tint is not None:  # multiply the texture toward a colour: keeps detail, kills pale washout
+            try:
+                mixn = nt.nodes.new("ShaderNodeMix")
+                mixn.data_type = 'RGBA'
+                mixn.blend_type = 'MULTIPLY'
+                mixn.inputs["Factor"].default_value = 1.0
+                mixn.inputs["B"].default_value = (*tint[:3], 1.0)
+                nt.links.new(src, mixn.inputs["A"])
+                src = mixn.outputs["Result"]
+            except Exception:
+                mixn = nt.nodes.new("ShaderNodeMixRGB")
+                mixn.blend_type = 'MULTIPLY'
+                mixn.inputs["Fac"].default_value = 1.0
+                mixn.inputs["Color2"].default_value = (*tint[:3], 1.0)
+                nt.links.new(src, mixn.inputs["Color1"])
+                src = mixn.outputs["Color"]
+        nt.links.new(src, bsdf.inputs["Base Color"])
     if noise_wave > 0.0:
         noise = nt.nodes.new("ShaderNodeTexNoise")
         noise.inputs["Scale"].default_value = 2.5
@@ -1867,7 +1883,11 @@ def _leaf_card_material(name, image_path):
     bsdf.inputs["Roughness"].default_value = 0.7
     tex = nt.nodes.new("ShaderNodeTexImage")
     tex.image = bpy.data.images.load(os.path.abspath(image_path))
-    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    hs = nt.nodes.new("ShaderNodeHueSaturation")
+    hs.inputs["Saturation"].default_value = 0.72  # mute: raw sprite greens read garish under an overcast sky
+    hs.inputs["Value"].default_value = 0.88
+    nt.links.new(tex.outputs["Color"], hs.inputs["Color"])
+    nt.links.new(hs.outputs["Color"], bsdf.inputs["Base Color"])
     nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
     for attr, val in (("surface_render_method", "DITHERED"), ("blend_method", "CLIP")):
         try:
@@ -1905,11 +1925,29 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         return []
     zs = [v.z for v in verts]
     zmin, zmax = min(zs), max(zs)
-    thr = zmin + (zmax - zmin) * 0.45
+    thr = zmin + (zmax - zmin) * 0.30  # start low: a canopy that begins at 45% leaves a bare pole
     spread = (zmax - zmin) * 0.16
     cands = [v for v in verts if v.z > thr]
-    rnd.shuffle(cands)
-    anchors = cands[:max_blobs]  # random subset: clusters land where branch verts concentrate (tips)
+    cands.sort(key=lambda v: -(v.x * v.x + v.y * v.y))  # crown rim first: kills the bare-pole look
+    outer = cands[: max(max_blobs * 2, len(cands) // 3)]
+    rnd.shuffle(outer)
+    anchors = outer[: max_blobs // 2]  # half from real branch tips: the crown follows the skeleton
+    if cands:  # other half fills the crown ellipsoid shell: no bare pole, no gaps between puffs
+        cx = sum(v.x for v in cands) / len(cands)
+        cy = sum(v.y for v in cands) / len(cands)
+        cz = zmin + (zmax - zmin) * 0.60
+        span_z = zmax - zmin
+        rx = max(max((abs(v.x - cx) for v in cands), default=0.0), span_z * 0.20, 0.4)
+        ry = max(max((abs(v.y - cy) for v in cands), default=0.0), span_z * 0.20, 0.4)
+        rz = max(span_z * 0.30, 0.3)  # crown minimums scale with height: no lollipop puffs on poles
+        while len(anchors) < max_blobs:
+            u = rnd.uniform(0.0, 6.283)
+            vv = rnd.uniform(-0.35, 1.0)  # bias the crown top, sparse skirt below centre
+            s2 = math.sqrt(max(0.0, 1.0 - vv * vv))
+            rr = rnd.uniform(0.55, 0.95)
+            anchors.append(Vector((cx + rx * rr * s2 * math.cos(u),
+                                   cy + ry * rr * s2 * math.sin(u),
+                                   cz + rz * rr * vv)))
     made = []
     if leaf_image:
         quad = _unit_quad_mesh("LeafCardQuad")
@@ -1920,7 +1958,7 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
             d.parent = parent
             d.location = (a.x, a.y, a.z)
             d.rotation_euler = (rnd.uniform(0, 6.283), rnd.uniform(0, 6.283), rnd.uniform(0, 6.283))
-            s = (zmax - zmin) * rnd.uniform(0.10, 0.16)
+            s = (zmax - zmin) * rnd.uniform(0.13, 0.21)  # large enough that neighbouring cards merge
             d.scale = (s, s, s)
             if len(d.data.materials) == 0 and len(d.data.polygons) > 0:
                 d.data.materials.append(mat)
@@ -1940,10 +1978,10 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
             d.scale = (s, s, s)
             made.append(d.name)
         return made
-    foliage = _tex_material(f"{name}_Foliage", None, leaf_color or [0.07, 0.16, 0.05],
-                            roughness=0.9, noise_wave=0.5)
-    for i, a in enumerate(anchors[:12]):
-        r = rnd.uniform(0.75, 1.15) * spread
+    foliage = _tex_material(f"{name}_Foliage", None, leaf_color or [0.045, 0.085, 0.04],
+                            roughness=1.0, noise_wave=0.6)
+    for i, a in enumerate(anchors[:40]):  # enough small blobs to merge into one crown mass at range
+        r = rnd.uniform(0.5, 0.85) * spread
         bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=1.0,
                                               location=(a.x, a.y, a.z + r * 0.25))
         b = bpy.context.active_object
@@ -1961,7 +1999,7 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
     return made
 
 
-def _skin_tree(name, location, height, seed, bark_image=""):
+def _skin_tree(name, location, height, seed, bark_image="", leaf_image=""):
     """Native tree via the built-in Skin Modifier: a seeded branch skeleton (verts + edges) gets volume from
     SKIN with a per-vertex radius taper and a marked root, then SUBSURF, applied to a static mesh; the crown
     is 3-6 jittered ico-sphere foliage blobs at the branch tips. No add-on, no download - the reliable
@@ -2005,6 +2043,15 @@ def _skin_tree(name, location, height, seed, bark_image=""):
     o.data.materials.append(_tex_material(f"{name}_Bark", bark_image or None, [0.30, 0.20, 0.12],
                                           roughness=0.95, tex_scale=1.5))
     parts = [o]
+    if leaf_image:
+        canopy_names = _attach_canopy(o, o, name, seed, max_blobs=70, leaf_image=leaf_image)
+        parts += [bpy.data.objects[n] for n in canopy_names]
+        root = bpy.data.objects.new(name, None)
+        _scene().collection.objects.link(root)
+        for p in parts:
+            p.parent = root
+        root.location = _vec3(location)
+        return root, [p.name for p in parts]
     foliage = _tex_material(f"{name}_Foliage", None, [0.07, 0.16, 0.05], roughness=0.9, noise_wave=0.5)
     blob_at = [verts[t] for t in tips] + [(0.0, 0.0, trunk_top + 0.12 * height)]
     for i, (bx, by, bz) in enumerate(blob_at):
@@ -2067,7 +2114,7 @@ def add_tree(name: str = "Tree", location: list[float] | None = None, preset: st
         notes.append("mtree template generation failed (headless memory spike); fell back")
         engine = "skin"
     if engine in ("skin",):
-        root, parts = _skin_tree(name, list(loc), h, seed, bark_image)
+        root, parts = _skin_tree(name, list(loc), h, seed, bark_image, leaf_image)
         r = {"tree": root.name, "parts": parts, "engine": "skin"}
         if notes:
             r["note"] = "; ".join(notes)
@@ -2139,12 +2186,15 @@ def _retexture_mtree(tpl, name: str, bark_image: str) -> None:
 def scatter_trees(name: str = "Trees", region: list[float] | None = None, count: int = 12, seed: int = 1,
                   preset: str = "", height: list[float] | None = None, avoid: list | None = None,
                   levels: int = 3, engine: str = "auto", bark_image: str = "",
-                  leaf_image: str = "") -> dict:
+                  leaf_image: str = "", max_blobs: int = 90, canopy_detail: str = "cards") -> dict:
     """Scatter `count` procedural trees (see add_tree) randomly over region [xmin, ymin, xmax, ymax]
     (metres). avoid: list of [x, y, radius] circles to keep clear (buildings, paths). seed makes the
     layout reproducible. height: [min, max] metres. engine: same chain as add_tree; when the mtree engine
     is available, ONE template tree is baked and every scatter instance is a linked duplicate sharing its
     mesh (constant memory, fast render), with seeded per-instance rotation z and 0.85-1.15 scale jitter.
+    max_blobs: canopy anchors per tree - raise it for distant treelines (small sparse cards read as
+    confetti at range). canopy_detail: "cards" (alpha leaf-cards, best near the camera) or "solid"
+    (merged blob crown mass) - alpha cards erode away past ~40m, so distant treelines need "solid".
     Returns the tree EMPTY names and the engine actually used."""
     import random
     xmin, ymin, xmax, ymax = region or [-10, -10, 10, 10]
@@ -2177,8 +2227,10 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
                 inst = bpy.data.objects.new(f"{name}_{i:02d}_M", tpl.data)
                 _scene().collection.objects.link(inst)
                 inst.parent = root
-                _attach_canopy(tpl, inst, f"{name}_{i:02d}", seed * 100 + i, max_blobs=90,
-                               leaf_tpl=leaf_tpl, leaf_image=leaf_image)
+                solid = canopy_detail == "solid"
+                _attach_canopy(tpl, inst, f"{name}_{i:02d}", seed * 100 + i, max_blobs=max_blobs,
+                               leaf_tpl=None if solid else leaf_tpl,
+                               leaf_image="" if solid else leaf_image)
                 jitter = rnd.uniform(0.85, 1.15)
                 h = rnd.uniform(hmin, hmax)
                 if span > 0.01:
@@ -2198,6 +2250,60 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
         used = t.get("engine")
         made.append(t["tree"])
     return {"trees": made, "count": len(made), "engine": used}
+
+
+def scatter_reeds(name: str = "Reeds", shore: str = "both", count: int = 24, seed: int = 5,
+                  water_z: float = 0.12, height: list | None = None, color: list | None = None) -> dict:
+    """Shoreline reed clusters along the water's edge - the detail that makes a lake read as a lake.
+    Needs a build_terrain terrain first (reads its stored params): clusters sit at the shoreline where
+    the terrain crosses water_z, on the near shore and/or the far shore (shore: near|far|both), each
+    cluster a few thin tilted tapered cones. height: [min, max] metres."""
+    import random
+    p = _scene().get("terrain_params")
+    if not p:
+        raise ValueError("scatter_reeds needs a build_terrain terrain first (no terrain_params stored)")
+    rnd = random.Random(seed)
+    hmin, hmax = height or [0.35, 0.8]
+    mat = _tex_material(f"{name}_Mat", None, color or [0.25, 0.30, 0.12], roughness=0.9)
+    shore_y, land_h, bed, far = p["shore_y"], p["land_height"], p["bed_depth"], p["far_shore_y"]
+    flh = p.get("far_land_height") or land_h
+    sx = p.get("size_x", 70.0)
+    seed0 = p["seed"]
+
+    def y_cross(x, which):
+        if which == "near":
+            eff = shore_y + 1.4 * math.sin(x * 0.21 + seed0 * 2.0) + 0.6 * math.sin(x * 0.53 + seed0)
+            return eff + 7.0 * (land_h - water_z) / (land_h - bed)
+        u = min(1.0, max(0.0, (water_z - bed) / (flh - bed)))
+        lo, hi = 0.0, 1.0
+        for _ in range(24):
+            mid = (lo + hi) / 2
+            if mid * mid * (3 - 2 * mid) < u:
+                lo = mid
+            else:
+                hi = mid
+        eff = far + (1.1 * math.sin(x * 0.19 + seed0 * 3.0) if far > shore_y else 0.0)
+        return eff + 6.0 * (lo + hi) / 2
+
+    shores = [s for s in ("near", "far")
+              if (shore == "both" or shore == s) and (s == "near" or far > shore_y)]
+    made = []
+    for i in range(count):
+        which = shores[i % len(shores)]
+        x = rnd.uniform(-sx * 0.45, sx * 0.45)
+        y = y_cross(x, which) + rnd.uniform(-0.3, 0.3)
+        for j in range(rnd.randint(3, 6)):
+            h = rnd.uniform(hmin, hmax)
+            c = add_primitive("cone", f"{name}_{i:02d}_{j}",
+                              [x + rnd.uniform(-0.15, 0.15), y + rnd.uniform(-0.15, 0.15),
+                               water_z - 0.05 + h / 2],
+                              scale=[0.02, 0.02, h / 2], size=1.0)
+            co = _obj(c["object"] if "object" in c else c["name"])
+            co.rotation_euler.x = rnd.uniform(-0.12, 0.12)
+            co.rotation_euler.y = rnd.uniform(-0.12, 0.12)
+            co.data.materials.append(mat)
+            made.append(co.name)
+    return {"reeds": made, "count": len(made)}
 
 
 def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -25.0, y_max: float = 45.0,
@@ -2261,7 +2367,7 @@ def _ground_z(x: float, y: float) -> float:
 
 def build_path(name: str = "Path", points: list | None = None, width: float = 1.3, z: float = 0.53,
                color: list[float] | None = None, image_path: str = "", tex_scale: float = 30.0,
-               bump: float = 0.0, mute: float = 0.0) -> dict:
+               bump: float = 0.0, mute: float = 0.0, tint: list[float] | None = None) -> dict:
     """Dirt path: a flat ribbon mesh through the given [x, y] waypoints (metres) at height z, so the
     walking camera has a readable route from the far framing to the cottage door. image_path: optional
     tiling ground texture (gravel/dirt); otherwise a flat color. bump: noise-free image bump strength."""
@@ -2286,7 +2392,8 @@ def build_path(name: str = "Path", points: list | None = None, width: float = 1.
     o = bpy.data.objects.new(name, mesh)
     _scene().collection.objects.link(o)
     mesh.materials.append(_tex_material(f"{name}_Mat", image_path or None, color or [0.34, 0.26, 0.17],
-                                        roughness=1.0, tex_scale=tex_scale, bump=bump, mute=mute))
+                                        roughness=1.0, tex_scale=tex_scale, bump=bump, mute=mute,
+                                        tint=tint))
     return _info(o)
 
 
@@ -2303,13 +2410,35 @@ def build_water(name: str = "Lake", location: list[float] | None = None, size: f
     return o
 
 
+def _ridge_material(name, rc):
+    """Distant-ridge material: the hazy base colour broken up by large-scale noise between a darker
+    and lighter shade of itself, so the backdrop reads as forested ridges, not flat paper cutouts."""
+    m = _tex_material(name, None, rc, roughness=1.0)
+    nt = m.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    noise = nt.nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = 0.8
+    noise.inputs["Detail"].default_value = 2.0
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (*[c * 0.70 for c in rc], 1.0)
+    ramp.color_ramp.elements[1].color = (*[min(1.0, c * 1.14) for c in rc], 1.0)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    nt.links.new(tc.outputs["Generated"], noise.inputs["Vector"])
+    nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    return m
+
+
 def build_mountains(name: str = "Mountains", y: float = 48.0, span: float = 90.0, count: int = 6,
                     height: list[float] | None = None, seed: int = 5,
-                    color: list[float] | None = None, rows: int = 1) -> dict:
+                    color: list[float] | None = None, rows: int = 1,
+                    front_clear_y: float | None = None) -> dict:
     """Low-poly mountain backdrop: `count` overlapping cones along the line y=`y`, x spread over `span`
     metres. rows > 1 adds depth layers behind the first, each hazier and a little lower, so the horizon
     reads as receding ridges instead of one row of triangles. Desaturated blue-grey reads as atmospheric
-    haze against the HDRI sky. Cheap to render; meant for the far background, not close-ups."""
+    haze against the HDRI sky. front_clear_y: if set, every cone's radius is clamped so its near edge
+    stays behind this y - prevents wide ridges from reaching in front of the shoreline as smooth grey
+    wedges. Cheap to render; meant for the far background, not close-ups."""
     import random
     hmin, hmax = (height or [6.0, 14.0])
     base = color or [0.36, 0.42, 0.50]
@@ -2318,13 +2447,15 @@ def build_mountains(name: str = "Mountains", y: float = 48.0, span: float = 90.0
     for row in range(max(1, rows)):
         fade = row * 0.35
         rc = [c + (0.66 - c) * min(fade, 0.7) for c in base]
-        mat = _tex_material(f"{name}_Mat{row}", None, rc, roughness=1.0)
+        mat = _ridge_material(f"{name}_Mat{row}", rc)
         yy = y + row * 9.0
         for i in range(count):
             x = (-span / 2 + span * (i + 0.5 + 0.5 * (row % 2)) / count
                  + rnd.uniform(-span / count / 3, span / count / 3))
             h = rnd.uniform(hmin, hmax) * (1.0 - row * 0.15)
             r = span / count * rnd.uniform(1.2, 1.8)
+            if front_clear_y is not None:
+                r = max(3.0, min(r, yy - front_clear_y))
             bpy.ops.mesh.primitive_cone_add(vertices=rnd.choice((5, 6, 7, 8)), radius1=r, radius2=0,
                                             depth=h, location=(x, yy + rnd.uniform(-4, 4), h / 2 - 0.5))
             o = bpy.context.active_object
