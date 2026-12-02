@@ -32,17 +32,23 @@ mp4 = sys.argv[3] if len(sys.argv) > 3 else os.path.join(OUT, "cottage_flythroug
 b = Bridge()
 try:
     b.call("new_scene", {"preset": "9:16", "fps": FPS, "frame_end": END, "clear_color": [0, 0, 0]})
-    b.call("render_settings", {"engine": "CYCLES", "samples": 4})
-    info = b.call("photo_to_scene", {"image_path": PHOTO, "depth_path": DEPTH, "depth_scale": 0.30})
+    b.call("render_settings", {"engine": "CYCLES", "samples": 2})
+    info = b.call("photo_to_scene", {"image_path": PHOTO, "depth_path": DEPTH, "depth_scale": 0.5,
+                                     "margin": 2.2, "grid": 240})
+    b.call("set_scene", {"width": 540, "height": 960})  # photo_to_scene sets a low res; override to delivery res
     print(info)
     d = info["camera_distance"]
     cam = info["camera"]
 
-    # 10s cinematic: slow dolly-in with a gentle pan/tilt (keyframed rotation; a track-to constraint would
-    # roll the camera 90 degrees when it looks straight down -Z at the photo plane)
-    b.call("camera_move", {"camera": cam, "from_location": [0, 0.04, d], "to_location": [0.10, -0.03, d * 0.85],
-                           "to_rotation_deg": [2.0, -3.0, 0],
-                           "start_frame": 1, "end_frame": END, "easing": "EASE_IN_OUT"})
+    # v2 (user direction): slow approach to the cottage (frames 1-110), then a smooth turn toward the view the
+    # cottage faces - the lake, trees and mountains - settling on the wide scene. Keyframed rotation, not a
+    # track-to constraint (it rolls 90 degrees when the camera looks straight down -Z at the photo plane).
+    b.call("camera_move", {"camera": cam, "from_location": [0, 0.05, d], "to_location": [-0.22, 0.03, 2.05],
+                           "to_rotation_deg": [0, 6, 0], "start_frame": 1, "end_frame": 110,
+                           "easing": "EASE_IN_OUT"})
+    b.call("camera_move", {"camera": cam, "to_location": [0.26, -0.02, 1.95], "to_rotation_deg": [4, -17, 0],
+                           "start_frame": 110, "end_frame": END, "easing": "EASE_IN_OUT"})
+    b.call("camera_shake", {"camera": cam, "strength": 0.012, "speed": 3})
     print(b.call("render_animation", {"path": mp4, "frame_start": start, "frame_end": end}))
     print("demo photo done")
 finally:

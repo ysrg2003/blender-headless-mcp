@@ -1412,19 +1412,31 @@ def photo_to_scene(image_path: str, depth_path: str, name: str = "Photo", grid: 
 
     W = grid
     H = max(2, round(grid * ih / iw))
-    h = plane_height * margin
-    w = h * aspect
+    # photo maps 1:1 onto the central plane_height x (plane_height*aspect) region; the margin bands around it
+    # MIRROR the edge content (a mirrored slice of cottage wall, trees or water reads naturally, where a smeared
+    # clamp looks like streaks), absorbing big camera moves without black edges
+    h0 = plane_height
+    w0 = h0 * aspect
+    h = h0 * margin
+    w = w0 * margin
+
+    def fold(t: float) -> float:
+        if t < 0.0:
+            return -t
+        if t > 1.0:
+            return 2.0 - t
+        return t
+
     xs = np.linspace(-w / 2, w / 2, W + 1)
     ys = np.linspace(-h / 2, h / 2, H + 1)
     verts, uvs = [], []
     for j, y in enumerate(ys):
-        # bilinear depth sample; Blender image rows are bottom-up, dpix was flipped to top-down
-        v = j / H
+        v = fold((y + h0 / 2) / h0)
         fy = (1 - v) * (dh - 1)
         y0, y1 = int(fy), min(int(fy) + 1, dh - 1)
         ty = fy - y0
         for i, x in enumerate(xs):
-            u = i / W
+            u = fold((x + w0 / 2) / w0)
             fx = u * (dw - 1)
             x0, x1 = int(fx), min(int(fx) + 1, dw - 1)
             tx = fx - x0
