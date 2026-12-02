@@ -40,6 +40,7 @@ def build(b: Bridge) -> str:
     b.call("set_scene", {"width": W, "height": H})
     b.call("set_hdri_world", {"image_path": os.path.join(ASSETS, "sky_overcast_1k.hdr"), "strength": 0.9})
     b.call("build_terrain", {"shore_y": 8.0, "y_max": 80.0, "far_shore_y": 28.0,
+                             "far_land_height": 1.6,
                              "image_path": os.path.join(ASSETS, "forest_floor_diff_1k.jpg"),
                              "tex_scale": 48.0})
     b.call("build_water", {"location": [0, 38, 0.12], "size": 90.0, "color": [0.02, 0.05, 0.07], "roughness": 0.26, "wave": 0.3})
@@ -48,14 +49,22 @@ def build(b: Bridge) -> str:
                           "image_path": os.path.join(ASSETS, "forest_floor_diff_1k.jpg"),
                           "tex_scale": 30.0, "bump": 0.4})
     b.call("build_cottage", {"location": [-2.2, 2.0, 0.45],
-                             "stone_image": os.path.join(ASSETS, "old_stone_wall_diff_1k.jpg")})
-    b.call("scatter_trees", {"name": "CottageTrees", "region": [-9, -1, -3.8, 7], "count": 6, "seed": 11,
-                             "preset": "Douglas Fir", "height": [3.0, 5.0],
-                             "avoid": [[-2.2, 2.0, 3.2], [0.3, -6.0, 2.0]]})
-    b.call("scatter_trees", {"name": "FarShore", "region": [-28, 34, 28, 42], "count": 10, "seed": 22,
-                             "preset": "Douglas Fir", "height": [4.0, 7.0], "levels": 2})
-    b.call("scatter_trees", {"name": "Slope", "region": [-32, 40, 32, 50], "count": 8, "seed": 33,
-                             "preset": "Small Pine", "height": [3.0, 6.0], "levels": 2})
+                             "stone_image": os.path.join(ASSETS, "old_stone_wall_diff_1k.jpg"),
+                             "roof_image": os.path.join(ASSETS, "clay_roof_tiles_02_diff_1k.jpg")})
+    bark = os.path.join(ASSETS, "bark_brown_02_diff_1k.jpg")
+    t1 = b.call("scatter_trees", {"name": "CottageTrees", "region": [-9, -1, -3.8, 7], "count": 6,
+                                  "seed": 11, "engine": "mtree", "bark_image": bark,
+                                  "height": [3.0, 5.0],
+                                  "avoid": [[-2.2, 2.0, 3.2], [0.3, -6.0, 2.0]]})
+    print("CottageTrees engine:", t1.get("engine"), t1.get("note", ""))
+    t2 = b.call("scatter_trees", {"name": "FarShore", "region": [-28, 34, 28, 42], "count": 10,
+                                  "seed": 22, "engine": "mtree", "bark_image": bark,
+                                  "height": [4.0, 7.0], "levels": 2})
+    print("FarShore engine:", t2.get("engine"), t2.get("note", ""))
+    t3 = b.call("scatter_trees", {"name": "Slope", "region": [-32, 40, 32, 50], "count": 8,
+                                  "seed": 33, "engine": "skin", "bark_image": bark,
+                                  "height": [3.0, 6.0], "levels": 2})
+    print("Slope engine:", t3.get("engine"))
     b.call("build_mountains", {"y": 70.0, "span": 140.0, "count": 6, "seed": 5, "rows": 2,
                                "height": [10.0, 20.0], "color": [0.45, 0.52, 0.60]})
     cam = b.call("add_camera", {"name": "Cam", "lens": 35.0})
@@ -69,6 +78,22 @@ def build(b: Bridge) -> str:
                            "to_rotation_deg": ROT_SETTLE, "start_frame": 120, "end_frame": END,
                            "easing": "EASE_IN_OUT"})
     b.call("camera_shake", {"camera": name, "strength": 0.004, "speed": 2})
+    # photographic finish: subtle DOF focused mid-path, muted AgX grade
+    b.call("exec_python", {"code": """
+import bpy
+cam = bpy.data.objects['%s'].data
+cam.dof.use_dof = True
+cam.dof.focus_distance = 11.0
+cam.dof.aperture_fstop = 5.6
+sc = bpy.context.scene
+try:
+    sc.view_settings.look = 'AgX - Medium Low Contrast'
+except Exception:
+    try: sc.view_settings.look = 'AgX - Low Contrast'
+    except Exception: pass
+sc.render.use_motion_blur = True
+result = 'dof+grade ok'
+""" % name})
     return name
 
 

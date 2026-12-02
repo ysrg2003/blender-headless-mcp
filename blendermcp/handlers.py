@@ -1769,90 +1769,354 @@ def set_hdri_world(image_path: str, strength: float = 1.0, rotation_deg: float =
     return {"world": w.name, "hdri": os.path.basename(image_path), "strength": strength}
 
 
+_MTREE_GEN_SCRIPT = r'''
+import bpy, sys
+import addon_utils
+argv = sys.argv[sys.argv.index("--") + 1:]
+out_blend, seed, target = argv[0], int(argv[1]), int(argv[2])
+addon_utils.enable("bl_ext.blender_org.modular_tree")
+bpy.ops.mtree.quick_generate(seed=seed)
+tree = next(o for o in bpy.context.scene.objects if o.name.startswith("Tree"))
+# leaves come from a GN modifier whose billboards misbehave headless (camera input unset) and whose
+# memory spike is the OOM source - drop them; the caller grows a procedural canopy on the real trunk.
+mod = next((m for m in tree.modifiers if m.type == "NODES"), None)
+if mod is not None:
+    tree.modifiers.remove(mod)
+leaf = next((o for o in bpy.context.scene.objects if o.name.startswith("Leaf")), None)
+if leaf is not None:
+    bpy.data.objects.remove(leaf)
+bark = bpy.data.materials.new("MtreeBark")
+bark.diffuse_color = (0.30, 0.20, 0.12, 1.0)
+if len(tree.data.materials) == 0:
+    tree.data.materials.append(bark)
+v = len(tree.data.vertices)
+if v > target > 0:
+    dec = tree.modifiers.new("Dec", "DECIMATE")
+    dec.ratio = max(0.02, target / v)
+    bpy.context.view_layer.objects.active = tree
+    bpy.ops.object.modifier_apply(modifier="Dec")
+for o in list(bpy.context.scene.objects):
+    if o is not tree:
+        bpy.data.objects.remove(o)
+tree.name = "MtreeTemplate"
+bpy.ops.wm.save_as_mainfile(filepath=out_blend)
+'''
+
+
+def _mtree_template(seed: int, target_verts: int = 8000, attempts: int = 3):
+    """Bake one Modular Tree (Mtree extension) TRUNK to a static mesh in a THROWAWAY Blender process -
+    quick_generate is memory-spiky headless and OOM-killed ~40% of probe runs, so it must never run inside
+    the live scene process - then cache the .blend and append the baked object. Mtree's GN leaf billboards
+    are dropped in the bake (they misbehave headless and cause the memory spike); _attach_canopy grows
+    procedural foliage on the real branch structure instead. Returns None on failure (caller falls back
+    to the skin/pine engines)."""
+    import subprocess, tempfile
+    cache_dir = os.path.join(tempfile.gettempdir(), "blender_mcp_tree_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    blend = os.path.join(cache_dir, f"mtree_s{seed}_t{target_verts}.blend")
+    if not os.path.exists(blend):
+        script = os.path.join(cache_dir, "_mtree_gen.py")
+        with open(script, "w") as f:
+            f.write(_MTREE_GEN_SCRIPT)
+        ok = False
+        for _ in range(attempts):
+            try:
+                r = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", "-noaudio",
+                                    "--python", script, "--", blend, str(seed),
+                                    str(target_verts)], capture_output=True, timeout=300)
+            except Exception:
+                continue
+            if r.returncode == 0 and os.path.exists(blend):
+                ok = True
+                break
+        if not ok:
+            return None
+    with bpy.data.libraries.load(blend) as (src, dst):
+        dst.objects = ["MtreeTemplate"]
+    tpl = dst.objects[0]
+    tpl.name = f"MtreeTemplate_s{seed}"
+    _scene().collection.objects.link(tpl)
+    return tpl
+
+
+def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 7, leaf_color=None):
+    """Procedural canopy on a bare branchy trunk: greedily pick spread-out verts in the upper 45% of
+    mesh_obj's mesh as canopy anchors, put a jittered ico-sphere foliage blob on each, parented to
+    `parent` (mesh space = parent-local space). Reads as a full crown at any distance, costs almost
+    nothing, deterministic per seed."""
+    import random
+    rnd = random.Random(seed)
+    verts = [v.co.copy() for v in mesh_obj.data.vertices]
+    if not verts:
+        return []
+    zs = [v.z for v in verts]
+    zmin, zmax = min(zs), max(zs)
+    thr = zmin + (zmax - zmin) * 0.55
+    spread = (zmax - zmin) * 0.20
+    cands = sorted((v for v in verts if v.z > thr), key=lambda v: -v.z)
+    anchors = []
+    for v in cands:
+        if all((v - a).length > spread for a in anchors):
+            anchors.append(v)
+        if len(anchors) >= max_blobs:
+            break
+    foliage = _tex_material(f"{name}_Foliage", None, leaf_color or [0.07, 0.16, 0.05],
+                            roughness=0.9, noise_wave=0.5)
+    made = []
+    for i, a in enumerate(anchors):
+        r = rnd.uniform(0.75, 1.15) * spread
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=1.0,
+                                              location=(a.x, a.y, a.z + r * 0.25))
+        b = bpy.context.active_object
+        b.name = f"{name}_Canopy{i}"
+        b.scale = (r, r, r * 0.75)
+        for v in b.data.vertices:
+            v.co.x *= rnd.uniform(0.85, 1.15)
+            v.co.y *= rnd.uniform(0.85, 1.15)
+            v.co.z *= rnd.uniform(0.85, 1.15)
+        for p in b.data.polygons:
+            p.use_smooth = True
+        b.data.materials.append(foliage)
+        b.parent = parent
+        made.append(b.name)
+    return made
+
+
+def _skin_tree(name, location, height, seed, bark_image=""):
+    """Native tree via the built-in Skin Modifier: a seeded branch skeleton (verts + edges) gets volume from
+    SKIN with a per-vertex radius taper and a marked root, then SUBSURF, applied to a static mesh; the crown
+    is 3-6 jittered ico-sphere foliage blobs at the branch tips. No add-on, no download - the reliable
+    middle engine between mtree and the cone pine."""
+    import random
+    rnd = random.Random(seed)
+    trunk_top = height * 0.55
+    verts = [(0.0, 0.0, 0.0), (0.0, 0.0, trunk_top * 0.5), (0.0, 0.0, trunk_top)]
+    edges = [(0, 1), (1, 2)]
+    radii = [0.09 * height, 0.075 * height, 0.06 * height]
+    tips = []
+    for _ in range(rnd.randint(3, 5)):
+        ang = rnd.uniform(0, 6.283)
+        tilt = rnd.uniform(0.5, 1.0)
+        ln = rnd.uniform(0.25, 0.45) * height
+        dx, dy = math.cos(ang) * tilt * ln, math.sin(ang) * tilt * ln
+        bz = trunk_top * rnd.uniform(0.75, 1.0)
+        mid = len(verts)
+        verts.append((dx * 0.5, dy * 0.5, bz + ln * 0.5))
+        verts.append((dx, dy, bz + ln))
+        edges.append((2, mid))
+        edges.append((mid, mid + 1))
+        radii += [0.03 * height, 0.012 * height]
+        tips.append(mid + 1)
+    me = bpy.data.meshes.new(f"{name}_Skel")
+    me.from_pydata(verts, edges, [])
+    me.update()
+    o = bpy.data.objects.new(f"{name}_Trunk", me)
+    _scene().collection.objects.link(o)
+    o.modifiers.new("Skin", "SKIN")
+    sub = o.modifiers.new("Sub", "SUBSURF")
+    sub.levels = 1
+    sub.render_levels = 2
+    layer = me.skin_vertices[0].data
+    for d, r in zip(layer, radii):
+        d.radius = (r, r)
+    layer[0].use_root = True
+    bpy.context.view_layer.objects.active = o
+    bpy.ops.object.modifier_apply(modifier="Skin")
+    bpy.ops.object.modifier_apply(modifier="Sub")
+    o.data.materials.append(_tex_material(f"{name}_Bark", bark_image or None, [0.30, 0.20, 0.12],
+                                          roughness=0.95, tex_scale=1.5))
+    parts = [o]
+    foliage = _tex_material(f"{name}_Foliage", None, [0.07, 0.16, 0.05], roughness=0.9, noise_wave=0.5)
+    blob_at = [verts[t] for t in tips] + [(0.0, 0.0, trunk_top + 0.12 * height)]
+    for i, (bx, by, bz) in enumerate(blob_at):
+        r = rnd.uniform(0.16, 0.26) * height
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=1.0, location=(bx, by, bz))
+        b = bpy.context.active_object
+        b.name = f"{name}_Foliage{i}"
+        b.scale = (r, r, r * 0.8)
+        for v in b.data.vertices:
+            v.co.x *= rnd.uniform(0.85, 1.15)
+            v.co.y *= rnd.uniform(0.85, 1.15)
+            v.co.z *= rnd.uniform(0.85, 1.15)
+        for p in b.data.polygons:
+            p.use_smooth = True
+        b.data.materials.append(foliage)
+        parts.append(b)
+    root = bpy.data.objects.new(name, None)
+    _scene().collection.objects.link(root)
+    for p in parts:
+        p.parent = root
+    root.location = _vec3(location)
+    return root, [p.name for p in parts]
+
+
 def add_tree(name: str = "Tree", location: list[float] | None = None, preset: str = "", height: float = 0.0,
-             seed: int = 0, levels: int = 3, leaves: bool = True) -> dict:
-    """Procedural tree via the bundled Sapling Tree Gen extension (enabled headless on demand). preset: a
-    Sapling preset name such as "Douglas Fir", "Small Pine", "White Birch" - unknown presets fall back to
-    the generic broadleaf default. height: metres; 0 keeps the preset's natural size. seed: variation.
-    levels: branch recursion (2 fast, 3 normal). Returns the parent EMPTY; the trunk is a bevelled curve
-    and the leaves a mesh, both parented to it, so move/rotate/scale the EMPTY.
-    SELF-CHECK: if Sapling yields no renderable geometry (known on headless 5.3: 0-vert leaf mesh and a
-    bare Curves object), the tool removes it and builds a procedural pine instead - the result always
-    renders. The 'engine' field in the return says which path produced the tree."""
-    import addon_utils
+             seed: int = 0, levels: int = 3, leaves: bool = True, engine: str = "auto",
+             bark_image: str = "") -> dict:
+    """Procedural tree with a self-checking engine chain. engine="auto" (default) tries, in order:
+    "mtree" (Modular Tree extension: real branching trunk + scattered leaves; the template is baked in a
+    throwaway Blender process and cached, so its headless memory spikes can never kill the live scene),
+    "skin" (built-in Skin Modifier skeleton tree - no downloads), "pine" (pure-Python cone pine, always
+    works). The 'engine' field in the return says which path actually produced the tree, and 'note'
+    explains any fallbacks. engine="sapling" selects the bundled Sapling extension explicitly (known to
+    yield empty geometry headless on 5.3; auto-falls back to the chain). preset: Sapling preset name
+    (sapling engine only). height: metres; 0 keeps natural size. bark_image: CC0 bark texture (Poly Haven
+    diffuse). Returns the parent EMPTY - move/rotate/scale that."""
     loc = _vec3(location)
     if loc[2] == 0.0:
         loc[2] = _ground_z(loc[0], loc[1])  # sit ON the terrain, never float
-    before = set(bpy.data.objects)
-    try:
-        addon_utils.enable("bl_ext.blender_org.sapling_tree_gen", default_set=False, persistent=False)
-    except Exception as e:
-        raise RuntimeError(f"Sapling Tree Gen extension unavailable: {e}")
-    kwargs: dict = {"seed": seed, "levels": levels}
-    if not leaves:
-        kwargs["leafLeaves"] = 0
-    if preset:
+    h = max(height, 3.0) if height else 4.0
+    notes = []
+    if engine in ("auto", "mtree"):
+        tpl = _mtree_template(seed)
+        if tpl is not None:
+            _retexture_mtree(tpl, name, bark_image)
+            root = bpy.data.objects.new(name, None)
+            _scene().collection.objects.link(root)
+            tpl.parent = root
+            canopy = _attach_canopy(tpl, tpl, name, seed)
+            bpy.context.view_layer.update()
+            zs = [(tpl.matrix_world @ Vector(c)).z for c in tpl.bound_box]
+            span = max(zs) - min(zs) if zs else 0.0
+            if height > 0.0 and span > 0.01:
+                root.scale = (height / span,) * 3
+            root.location = loc
+            return {"tree": root.name, "parts": [tpl.name] + canopy, "engine": "mtree"}
+        notes.append("mtree template generation failed (headless memory spike); fell back")
+        engine = "skin"
+    if engine in ("skin",):
+        root, parts = _skin_tree(name, list(loc), h, seed, bark_image)
+        r = {"tree": root.name, "parts": parts, "engine": "skin"}
+        if notes:
+            r["note"] = "; ".join(notes)
+        return r
+    if engine in ("auto", "pine"):
+        root, parts = _pine(name, list(loc), h, seed, bark_image)
+        r = {"tree": root.name, "parts": parts, "engine": "procedural-pine"}
+        if notes:
+            r["note"] = "; ".join(notes)
+        return r
+    if engine == "sapling":
+        import addon_utils
+        before = set(bpy.data.objects)
         try:
-            bpy.ops.curve.tree_add(preset=preset, **kwargs)
-        except TypeError:
-            bpy.ops.curve.tree_add(**kwargs)  # unknown preset name: generic tree
-    else:
-        bpy.ops.curve.tree_add(**kwargs)
-    made = [o for o in bpy.data.objects if o not in before]
-    # self-check: Sapling 5.3 can produce an EMPTY tree headless (0-vert leaf mesh, bare Curves object)
-    usable = any(o.type == "MESH" and len(o.data.vertices) > 0 for o in made)
-    if not usable:
+            addon_utils.enable("bl_ext.blender_org.sapling_tree_gen", default_set=False, persistent=False)
+            kwargs: dict = {"seed": seed, "levels": levels}
+            if not leaves:
+                kwargs["leafLeaves"] = 0
+            if preset:
+                try:
+                    bpy.ops.curve.tree_add(preset=preset, **kwargs)
+                except TypeError:
+                    bpy.ops.curve.tree_add(**kwargs)
+            else:
+                bpy.ops.curve.tree_add(**kwargs)
+            made = [o for o in bpy.data.objects if o not in before]
+            usable = any(o.type == "MESH" and len(o.data.vertices) > 0 for o in made)
+        except Exception:
+            made, usable = [], False
+        if not usable:
+            for o in made:
+                bpy.data.objects.remove(o)
+            root, parts = _pine(name, list(loc), h, seed, bark_image)
+            return {"tree": root.name, "parts": parts, "preset": preset or "default",
+                    "engine": "procedural-pine", "note": "Sapling produced no renderable geometry headless"}
+        root = bpy.data.objects.new(name, None)
+        _scene().collection.objects.link(root)
         for o in made:
-            bpy.data.objects.remove(o)
-        root, made = _pine(name, list(loc), max(height, 3.0) if height else 4.0, seed)
-        return {"tree": root.name, "parts": made, "preset": preset or "default",
-                "engine": "procedural-pine", "note": "Sapling produced no renderable geometry headless"}
-    root = bpy.data.objects.new(name, None)
-    _scene().collection.objects.link(root)
-    for o in made:
-        o.parent = root
-    if height > 0.0 and made:
-        import mathutils
-        bpy.context.view_layer.update()
-        zs = []
-        for o in made:
-            for c in o.bound_box:
-                zs.append((o.matrix_world @ mathutils.Vector(c)).z)
-        span = max(zs) - min(zs) if zs else 0.0
-        if span > 0.01:
-            root.scale = (height / span,) * 3
-    root.location = loc
-    return {"tree": root.name, "parts": [o.name for o in made], "preset": preset or "default", "engine": "sapling"}
+            o.parent = root
+        if height > 0.0 and made:
+            bpy.context.view_layer.update()
+            zs = []
+            for o in made:
+                for c in o.bound_box:
+                    zs.append((o.matrix_world @ Vector(c)).z)
+            span = max(zs) - min(zs) if zs else 0.0
+            if span > 0.01:
+                root.scale = (height / span,) * 3
+        root.location = loc
+        return {"tree": root.name, "parts": [o.name for o in made], "preset": preset or "default",
+                "engine": "sapling"}
+    raise ValueError(f"unknown tree engine {engine!r}: auto|mtree|skin|pine|sapling")
+
+
+def _retexture_mtree(tpl, name: str, bark_image: str) -> None:
+    """Replace the placeholder materials baked into an mtree template (viewport-color only) with real
+    node materials: textured bark on the trunk, dark green on the leaves. Matched by slot name."""
+    for i, slot in enumerate(tpl.data.materials):
+        if slot is None:
+            continue
+        if "Leaf" in slot.name:
+            tpl.data.materials[i] = _tex_material(f"{name}_Leaf", None, [0.09, 0.18, 0.05],
+                                                  roughness=0.85, noise_wave=0.5)
+        else:
+            tpl.data.materials[i] = _tex_material(f"{name}_Bark", bark_image or None, [0.30, 0.20, 0.12],
+                                                  roughness=0.95, tex_scale=1.5)
 
 
 def scatter_trees(name: str = "Trees", region: list[float] | None = None, count: int = 12, seed: int = 1,
                   preset: str = "", height: list[float] | None = None, avoid: list | None = None,
-                  levels: int = 3) -> dict:
+                  levels: int = 3, engine: str = "auto", bark_image: str = "") -> dict:
     """Scatter `count` procedural trees (see add_tree) randomly over region [xmin, ymin, xmax, ymax]
     (metres). avoid: list of [x, y, radius] circles to keep clear (buildings, paths). seed makes the
-    layout reproducible. height: [min, max] metres. Returns the tree EMPTY names."""
+    layout reproducible. height: [min, max] metres. engine: same chain as add_tree; when the mtree engine
+    is available, ONE template tree is baked and every scatter instance is a linked duplicate sharing its
+    mesh (constant memory, fast render), with seeded per-instance rotation z and 0.85-1.15 scale jitter.
+    Returns the tree EMPTY names and the engine actually used."""
     import random
     xmin, ymin, xmax, ymax = region or [-10, -10, 10, 10]
     hmin, hmax = (height or [2.5, 5.5])
     rnd = random.Random(seed)
-    made = []
+    spots = []
     tries = 0
-    while len(made) < count and tries < count * 20:
+    while len(spots) < count and tries < count * 20:
         tries += 1
         x, y = rnd.uniform(xmin, xmax), rnd.uniform(ymin, ymax)
         if any((x - ax) ** 2 + (y - ay) ** 2 < ar * ar for ax, ay, ar in (avoid or [])):
             continue
-        i = len(made)
+        spots.append((x, y))
+    if engine in ("auto", "mtree"):
+        tpl = _mtree_template(seed)
+        if tpl is not None:
+            _retexture_mtree(tpl, f"{name}_Tpl", bark_image)
+            bpy.context.view_layer.update()
+            zs = [(tpl.matrix_world @ Vector(c)).z for c in tpl.bound_box]
+            span = max(zs) - min(zs) if zs else 0.0
+            tpl.hide_render = True
+            tpl.hide_viewport = True
+            made = []
+            for i, (x, y) in enumerate(spots):
+                root = bpy.data.objects.new(f"{name}_{i:02d}", None)
+                _scene().collection.objects.link(root)
+                inst = bpy.data.objects.new(f"{name}_{i:02d}_M", tpl.data)
+                _scene().collection.objects.link(inst)
+                inst.parent = root
+                _attach_canopy(tpl, inst, f"{name}_{i:02d}", seed * 100 + i, max_blobs=5)
+                jitter = rnd.uniform(0.85, 1.15)
+                h = rnd.uniform(hmin, hmax)
+                if span > 0.01:
+                    root.scale = (h / span * jitter,) * 3
+                root.rotation_euler.z = rnd.uniform(0, 6.283)
+                root.location = (x, y, _ground_z(x, y))
+                made.append(root.name)
+            return {"trees": made, "count": len(made), "engine": "mtree",
+                    "note": "linked duplicates of one baked mtree template (template hidden)"}
+        engine = "skin"  # template failed: per-tree native fallback, never retry mtree per tree
+    made = []
+    used = None
+    for i, (x, y) in enumerate(spots):
         t = add_tree(name=f"{name}_{i:02d}", location=[x, y, 0.0], preset=preset,
-                     height=rnd.uniform(hmin, hmax), seed=seed * 1000 + i, levels=levels)
+                     height=rnd.uniform(hmin, hmax), seed=seed * 1000 + i, levels=levels,
+                     engine=engine, bark_image=bark_image)
+        used = t.get("engine")
         made.append(t["tree"])
-    return {"trees": made, "count": len(made)}
+    return {"trees": made, "count": len(made), "engine": used}
 
 
 def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -25.0, y_max: float = 45.0,
                   shore_y: float = 8.0, land_height: float = 0.5, bed_depth: float = -0.8,
-                  far_shore_y: float = 0.0, subdiv: int = 48, seed: int = 3, image_path: str = "",
-                  color: list[float] | None = None, tex_scale: float = 6.0) -> dict:
+                  far_shore_y: float = 0.0, far_land_height: float = 0.0, subdiv: int = 48, seed: int = 3,
+                  image_path: str = "", color: list[float] | None = None, tex_scale: float = 6.0) -> dict:
     """Landmass mesh for a lakeside scene: flat land at land_height metres, a gentle 7m slope down to the
     water at shore_y, and a lake bed dipping to bed_depth past it, plus mild undulation. With
     far_shore_y > shore_y the land rises back out of the water there (the far bank of a lake; leave 0
@@ -1870,7 +2134,8 @@ def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -2
         if wy <= shore_y:
             z = land_height + 0.12 * math.sin(wx * 0.35 + seed) * math.sin(wy * 0.3 + seed)
         elif far_shore_y > shore_y and wy > far_shore_y:
-            z = min(land_height, bed_depth + (wy - far_shore_y) * (land_height - bed_depth) / 6.0)
+            flh = far_land_height or land_height
+            z = min(flh, bed_depth + (wy - far_shore_y) * (flh - bed_depth) / 6.0)
         else:
             z = max(bed_depth, land_height - (wy - shore_y) * (land_height - bed_depth) / 7.0)
         v.co.z = z
@@ -1882,7 +2147,8 @@ def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -2
                         roughness=0.95, tex_scale=tex_scale)
     o.data.materials.append(mat)
     _scene()["terrain_params"] = {"shore_y": shore_y, "land_height": land_height,
-                                  "bed_depth": bed_depth, "far_shore_y": far_shore_y, "seed": seed}
+                                  "bed_depth": bed_depth, "far_shore_y": far_shore_y, "seed": seed,
+                                  "far_land_height": far_land_height}
     return _info(o)
 
 
@@ -1896,7 +2162,8 @@ def _ground_z(x: float, y: float) -> float:
     if y <= shore_y:
         return land_h + 0.12 * math.sin(x * 0.35 + p["seed"]) * math.sin(y * 0.3 + p["seed"])
     if far > shore_y and y > far:
-        return min(land_h, bed + (y - far) * (land_h - bed) / 6.0)
+        flh = p.get("far_land_height") or land_h
+        return min(flh, bed + (y - far) * (flh - bed) / 6.0)
     return max(bed, land_h - (y - shore_y) * (land_h - bed) / 7.0)
 
 
@@ -1977,7 +2244,7 @@ def build_mountains(name: str = "Mountains", y: float = 48.0, span: float = 90.0
 
 def build_cottage(name: str = "Cottage", location: list[float] | None = None, rotation_deg: float = 0.0,
                   width: float = 4.0, depth: float = 3.4, wall_height: float = 2.5,
-                  roof_height: float = 1.5, stone_image: str = "",
+                  roof_height: float = 1.5, stone_image: str = "", roof_image: str = "",
                   roof_color: list[float] | None = None) -> dict:
     """Small stone cottage as a parented group: stone walls (optional stone image texture, e.g. Poly Haven
     CC0 old_stone_wall), a gabled roof prism with overhang, door and two windows on the FRONT (-Y) face,
@@ -2001,7 +2268,8 @@ def build_cottage(name: str = "Cottage", location: list[float] | None = None, ro
 
     stone = _tex_material(f"{name}_Stone", stone_image or None, [0.55, 0.52, 0.47],
                           roughness=0.9, tex_scale=0.6, bump=0.3 if stone_image else 0.0, coord="Object")
-    roof_mat = _tex_material(f"{name}_Roof", None, roof_color or [0.30, 0.13, 0.10], roughness=0.7)
+    roof_mat = _tex_material(f"{name}_Roof", roof_image or None, roof_color or [0.30, 0.13, 0.10],
+                             roughness=0.7, tex_scale=1.2)
     wood = _tex_material(f"{name}_Wood", None, [0.25, 0.15, 0.08], roughness=0.8)
     trim = _tex_material(f"{name}_Trim", None, [0.85, 0.83, 0.78], roughness=0.7)
     glass = _tex_material(f"{name}_Glass", None, [0.13, 0.17, 0.22], roughness=0.08)
@@ -2024,6 +2292,13 @@ def build_cottage(name: str = "Cottage", location: list[float] | None = None, ro
     # openings, not flat decals; plus porch steps and chimney
     box("DoorFrame", 1.1, 0.10, 2.1, 0.0, -depth / 2 - 0.01, 1.05, trim)
     box("Door", 0.9, 0.10, 1.9, 0.0, -depth / 2 - 0.05, 0.95, wood)
+    box("DoorPanelT", 0.60, 0.04, 0.62, 0.0, -depth / 2 - 0.105, 1.32, wood)
+    box("DoorPanelB", 0.60, 0.04, 0.55, 0.0, -depth / 2 - 0.105, 0.52, wood)
+    knob = add_primitive("sphere", f"{name}_DoorKnob", [0.32, -depth / 2 - 0.13, 0.95],
+                         scale=[0.04, 0.04, 0.04])
+    ko = _obj(knob["object"] if "object" in knob else knob["name"])
+    ko.parent = root
+    ko.data.materials.append(trim)
     for side, wx in (("WindowL", -width / 4 - 0.1), ("WindowR", width / 4 + 0.1)):
         box(side + "Frame", 0.9, 0.10, 1.1, wx, -depth / 2 - 0.01, 1.5, trim)
         box(side, 0.7, 0.06, 0.9, wx, -depth / 2 - 0.04, 1.5, glass)
