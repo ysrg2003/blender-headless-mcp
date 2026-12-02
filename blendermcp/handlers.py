@@ -149,8 +149,8 @@ def scene_info() -> dict:
 
 def set_scene(fps: int | None = None, frame_start: int | None = None, frame_end: int | None = None,
               preset: str | None = None, width: int | None = None, height: int | None = None,
-              current_frame: int | None = None) -> dict:
-    """Change fps, frame range, canvas size (by preset or width/height) or current frame."""
+              resolution_percentage: int | None = None, current_frame: int | None = None) -> dict:
+    """Change fps, frame range, canvas size (by preset or width/height), render scale or current frame."""
     sc = _scene()
     if preset:
         if preset not in PRESETS:
@@ -160,6 +160,8 @@ def set_scene(fps: int | None = None, frame_start: int | None = None, frame_end:
         sc.render.resolution_x = width
     if height:
         sc.render.resolution_y = height
+    if resolution_percentage:
+        sc.render.resolution_percentage = resolution_percentage
     if fps:
         sc.render.fps = fps
     if frame_start is not None:
@@ -1485,6 +1487,9 @@ def photo_to_scene(image_path: str, depth_path: str, name: str = "Photo", grid: 
     sc.camera = co
     return {"mesh": o.name, "camera": co.name, "vertices": len(verts), "faces": len(faces),
             "camera_distance": round(d, 3), "plane": [round(w, 3), round(h, 3)],
+            "photo_region": [round(w0, 3), round(h0, 3)], "photo_aspect": round(aspect, 4),
+            "resolution": [sc.render.resolution_x, sc.render.resolution_y],
+            "margin": margin, "depth_scale": depth_scale, "plane_height": plane_height, "lens": lens,
             "note": "camera fills the photo exactly; small camera_move / camera_orbit give parallax"}
 
 

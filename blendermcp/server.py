@@ -52,9 +52,20 @@ def make_server(bridge: Bridge | None = None):
         def make(name, timeout):
             def tool(**kwargs):
                 try:
-                    return bridge.call(name, kwargs, timeout=timeout)
+                    res = bridge.call(name, kwargs, timeout=timeout)
                 except BlenderError as e:
                     raise ValueError(str(e)) from None
+                if name == "photo_to_scene" and isinstance(res, dict) and "camera_distance" in res:
+                    # prevention layer: tell the agent the safe camera envelope for this scene, so paths
+                    # are planned inside it rather than corrected after artifacts render
+                    from .envelope import camera_envelope
+                    half_w = res["photo_region"][0] / 2
+                    half_h = res["photo_region"][1] / 2
+                    res["camera_envelope"] = camera_envelope(
+                        half_w, half_h, depth_raise=res["depth_scale"] * res["plane_height"] * 0.15,
+                        cam_start=[0.0, 0.0, res["camera_distance"]], margin=res["margin"],
+                        lens=res["lens"], res=tuple(res["resolution"]))
+                return res
             return tool
 
         fn = make(spec["name"], SLOW.get(spec["name"], 600))
@@ -66,6 +77,7 @@ def make_server(bridge: Bridge | None = None):
     # host-side tools run in this process, not in Blender
     import importlib
     host_mod = importlib.import_module(".host_handlers", __package__)
+    host_mod._set_bridge(bridge)
     for spec in parse_handlers(HOST_HANDLERS):
         fn = getattr(host_mod, spec["name"])
         fn.__doc__ = spec["doc"]
