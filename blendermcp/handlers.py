@@ -1201,28 +1201,11 @@ def camera_move(camera: str, to_location: list[float], start_frame: int, end_fra
 
     camera: camera object name. to_location: [x, y, z] in metres (world space). from_location: optional
     explicit start pose; omit to continue from wherever the camera is at start_frame. to_rotation_deg:
-    optional [tilt, pan, roll] in degrees keyframed at the end (pan = y euler for cameras looking down -Z).
+    optional [tilt, pan, roll] in degrees keyframed at the end (pan = y euler for a camera looking down -Z).
     start_frame/end_frame: keyframe times. easing: EASE_IN_OUT (cinematic default), EASE_IN, EASE_OUT or
     LINEAR (constant speed). Example - slow push-in over 4s at 24fps:
     camera_move(camera="Cam", from_location=[0, -6, 1.5], to_location=[0, -3, 1.2], start_frame=1,
-                end_frame=96)""")
-
-s = s.replace(Turn a still photo + depth map (from the estimate_depth tool) into a parallax scene: a subdivided plane
-    textured with the photo, vertices pulled toward the camera by depth. Add camera_move/camera_orbit for a
-    cinematic fly-through. grid = mesh resolution across the width; margin enlarges the plane beyond the frame so
-    small camera moves never show the edges; depth_scale is relative to plane_height.,
-Turn a still photo + depth map (from the estimate_depth tool) into a parallax scene: a subdivided plane
-    textured with the photo, vertices pulled toward the camera by depth. Add camera_move/camera_orbit for a
-    cinematic fly-through, or use the photo_flythrough host tool which does everything including QA.
-
-    grid: mesh resolution across the width (160-240 is plenty; vertex count grows quadratically).
-    depth_scale: max displacement toward the camera, relative to plane_height (0.3 subtle, 0.5 strong
-    parallax; higher starts to tear geometry at depth edges). plane_height: world height of the photo in
-    metres (camera distance is derived from it and lens). margin: plane enlargement factor beyond the frame
-    (1.1 covers gentle moves, 2.0+ covers aggressive push/pan; the extra band MIRROR-folds the photo's edge
-    content so it reads naturally instead of streaking). lens: mm, 50 = natural.
-    The result includes camera_envelope: the safe camera-movement limits for this scene (prevention layer;
-    see README). Keep poses inside it and the margin fold never enters the central frame.
+                end_frame=96)"""
     c = _obj(camera)
     if from_location is not None:
         c.location = from_location
@@ -1392,9 +1375,9 @@ def render_animation(path: str, frame_start: int | None = None, frame_end: int |
                      engine: str | None = None, samples: int | None = None, quality: str = "MEDIUM") -> dict:
     """Render the frame range to an H.264 .mp4 (quality: LOWEST, LOW, MEDIUM, HIGH, PERC_LOSSLESS). Cycles can take
     a long time; use WORKBENCH or low samples for previews. path: output .mp4. frame_start/frame_end: render
-    a sub-range (chunks can be concatenated with ffmpeg -f concat -c copy). For camera paths over a
-    photo_to_scene build, prefer photo_flythrough, which validates probes before and spot-checks the encoded
-    mp4 after rendering; or run validate_frames on keyframes first yourself."""
+    a sub-range (chunks concatenate cleanly with ffmpeg -f concat -c copy). For camera paths over a
+    photo_to_scene build, prefer photo_flythrough, which validates probes before rendering and spot-checks
+    the encoded mp4 after; or run validate_frames on keyframes first yourself."""
     sc = _scene()
     if engine:
         render_settings(engine, samples or 16)
@@ -1436,8 +1419,16 @@ def photo_to_scene(image_path: str, depth_path: str, name: str = "Photo", grid: 
                    lens: float = 50.0) -> dict:
     """Turn a still photo + depth map (from the estimate_depth tool) into a parallax scene: a subdivided plane
     textured with the photo, vertices pulled toward the camera by depth. Add camera_move/camera_orbit for a
-    cinematic fly-through. grid = mesh resolution across the width; margin enlarges the plane beyond the frame so
-    small camera moves never show the edges; depth_scale is relative to plane_height."""
+    cinematic fly-through, or use the photo_flythrough host tool which does everything including QA.
+
+    grid: mesh resolution across the width (160-240 is plenty; vertex count grows quadratically).
+    depth_scale: max displacement toward the camera, relative to plane_height (0.3 subtle, 0.5 strong
+    parallax; higher starts to tear geometry at depth edges). plane_height: world height of the photo in
+    metres (camera distance derives from it and lens). margin: plane enlargement factor beyond the frame
+    (1.1 covers gentle moves, 2.0+ covers aggressive push/pan; the extra band MIRROR-folds the photo's edge
+    content so it reads naturally instead of streaking). lens: mm, 50 = natural.
+    The result includes camera_envelope: the safe camera-movement limits for this scene (prevention layer;
+    see README). Keep poses inside it and the margin fold never enters the central frame."""
     import numpy as np
     img = bpy.data.images.load(os.path.abspath(image_path))
     dep = bpy.data.images.load(os.path.abspath(depth_path))
