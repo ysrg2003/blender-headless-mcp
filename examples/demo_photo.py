@@ -43,8 +43,8 @@ try:
     # v2 (user direction): slow approach to the cottage (frames 1-110), then a smooth turn toward the view the
     # cottage faces - the lake, trees and mountains - settling on the wide scene. Keyframed rotation, not a
     # track-to constraint (it rolls 90 degrees when the camera looks straight down -Z at the photo plane).
-    b.call("camera_move", {"camera": cam, "from_location": [0, 0.05, d], "to_location": [-0.22, 0.03, 2.05],
-                           "to_rotation_deg": [0, 6, 0], "start_frame": 1, "end_frame": 110,
+    b.call("camera_move", {"camera": cam, "from_location": [0, 0.05, d], "to_location": [-0.14, 0.03, 2.10],
+                           "to_rotation_deg": [0, 4, 0], "start_frame": 1, "end_frame": 110,
                            "easing": "EASE_IN_OUT"})
     b.call("camera_move", {"camera": cam, "to_location": [0.26, -0.02, 1.95], "to_rotation_deg": [4, -17, 0],
                            "start_frame": 110, "end_frame": END, "easing": "EASE_IN_OUT"})
