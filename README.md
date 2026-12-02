@@ -140,4 +140,9 @@ The test suite runs real Blender: scene/modeling, geometry nodes, armature/IK/bi
 
 ## Headless render engines
 
+GitHub Actions (`headless-render` workflow) downloads a Blender binary on every push, runs the test suite
+and renders `examples/demo_walk.py`, uploading the mp4 as a build artifact. Note: Actions runners are
+CPU-only with no OpenGL GPU - EEVEE is unavailable there; use **Cycles CPU** (or Workbench for previews),
+which is what the demos default to.
+
 EEVEE requires a GPU/OpenGL context and is unavailable on most headless servers. Use CYCLES (CPU, slower but exact) or WORKBENCH (fast flat previews) when running without a display. `blender_version` reports what the connected binary supports.

@@ -1,0 +1,46 @@
+name: headless-render
+
+# Renders scenes/animations headless on a CPU-only GitHub runner: downloads a Blender
+# binary, runs a demo render through the bridge, uploads the mp4 as an artifact.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: pip install .
+
+      - name: Download Blender 5.3.0 (Linux x64)
+        run: |
+          curl -sSL -o /tmp/blender.tar.xz https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz
+          mkdir -p /tmp/bl && tar -xJf /tmp/blender.tar.xz -C /tmp/bl
+          /tmp/bl/blender-5.3.0-linux-x64/blender --version | head -1
+
+      - name: Run tests (no GPU on runners: Cycles CPU / Workbench only)
+        env:
+          BLENDER_BIN: /tmp/bl/blender-5.3.0-linux-x64/blender
+        run: python -m pytest tests/ -q
+
+      - name: Render demo animation (rigged character + camera dolly, Cycles CPU)
+        env:
+          BLENDER_BIN: /tmp/bl/blender-5.3.0-linux-x64/blender
+        run: python examples/demo_walk.py
+
+      - name: Upload render artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: renders
+          path: |
+            examples/out/walk.mp4
+            examples/out/walk_still.png
+          if-no-files-found: error
