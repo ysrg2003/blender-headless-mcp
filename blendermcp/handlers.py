@@ -1875,6 +1875,24 @@ def _mtree_template(seed: int, target_verts: int = 8000, attempts: int = 3):
     return tpl, leaf
 
 
+def _prim_mesh_once(kind: str, mesh_name: str, subdivisions: int = 2, vertices: int = 8):
+    """Create a primitive's MESH once and share it: bpy.ops.mesh.primitive_*_add gets slower with every
+    object already in the scene (depsgraph updates per op), so hundreds of reeds/flowers/blobs must be
+    linked-duplicate OBJECTS (bpy.data.objects.new is O(1)), never hundreds of operator calls."""
+    me = bpy.data.meshes.get(mesh_name)
+    if me:
+        return me
+    if kind == "ico":
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=subdivisions, radius=1.0)
+    else:  # cone: unit radius, depth 2 (scale [r, r, h/2] -> radius r, height h)
+        bpy.ops.mesh.primitive_cone_add(vertices=vertices, radius1=1.0, radius2=0.0, depth=2.0)
+    o = bpy.context.active_object
+    me = o.data
+    me.name = mesh_name
+    bpy.data.objects.remove(o, do_unlink=True)
+    return me
+
+
 def _leaf_card_material(name, image_path):
     """Alpha-carded leaf material: a leaf-cluster sprite (RGBA) on Principled with its alpha driving the
     surface alpha, dithered so cards cut out correctly in Cycles."""
@@ -1991,20 +2009,19 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         ramp.color_ramp.elements[1].color = (0.040, 0.070, 0.026, 1.0)
         nt.links.new(oi.outputs["Random"], ramp.inputs["Fac"])
         nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    ico = _prim_mesh_once("ico", "CanopyBlobMesh", subdivisions=2)
+    for p in ico.polygons:
+        p.use_smooth = True
+    if not ico.materials:
+        ico.materials.append(foliage)
     for i, a in enumerate(anchors[:40]):  # enough small blobs to merge into one crown mass at range
         r = rnd.uniform(0.5, 0.85) * spread
-        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=1.0,
-                                              location=(a.x, a.y, a.z + r * 0.25))
-        b = bpy.context.active_object
-        b.name = f"{name}_Canopy{i}"
-        b.scale = (r, r, r * 0.75)
-        for v in b.data.vertices:
-            v.co.x *= rnd.uniform(0.85, 1.15)
-            v.co.y *= rnd.uniform(0.85, 1.15)
-            v.co.z *= rnd.uniform(0.85, 1.15)
-        for p in b.data.polygons:
-            p.use_smooth = True
-        b.data.materials.append(foliage)
+        b = bpy.data.objects.new(f"{name}_Canopy{i}", ico)
+        _scene().collection.objects.link(b)
+        b.location = (a.x, a.y, a.z + r * 0.25)
+        b.scale = (r * rnd.uniform(0.85, 1.15), r * rnd.uniform(0.85, 1.15),
+                   r * 0.75 * rnd.uniform(0.85, 1.15))  # per-blob jitter via object scale, not mesh edits
+        b.rotation_euler = (rnd.uniform(0, 6.283), rnd.uniform(0, 6.283), rnd.uniform(0, 6.283))
         b.parent = parent
         made.append(b.name)
     return made
@@ -2311,16 +2328,18 @@ def scatter_reeds(name: str = "Reeds", shore: str = "both", count: int = 24, see
         else:
             x = rnd.uniform(-sx * 0.45, sx * 0.45)
             y = a
+        reed_mesh = _prim_mesh_once("cone", "ReedMesh", vertices=6)
+        if not reed_mesh.materials:
+            reed_mesh.materials.append(mat)
         for j in range(rnd.randint(3, 6)):
             h = rnd.uniform(hmin, hmax)
-            c = add_primitive("cone", f"{name}_{i:02d}_{j}",
-                              [x + rnd.uniform(-0.15, 0.15), y + rnd.uniform(-0.15, 0.15),
-                               water_z - 0.05 + h / 2],
-                              scale=[0.02, 0.02, h / 2], size=1.0)
-            co = _obj(c["object"] if "object" in c else c["name"])
+            co = bpy.data.objects.new(f"{name}_{i:02d}_{j}", reed_mesh)
+            _scene().collection.objects.link(co)
+            co.location = (x + rnd.uniform(-0.15, 0.15), y + rnd.uniform(-0.15, 0.15),
+                           water_z - 0.05 + h / 2)
+            co.scale = (0.02, 0.02, h / 2)
             co.rotation_euler.x = rnd.uniform(-0.12, 0.12)
             co.rotation_euler.y = rnd.uniform(-0.12, 0.12)
-            co.data.materials.append(mat)
             made.append(co.name)
     return {"reeds": made, "count": len(made)}
 
@@ -2337,21 +2356,25 @@ def scatter_flowers(name: str = "Flowers", region: list[float] | None = None, co
     hmin, hmax = height or [0.25, 0.55]
     head_mat = _tex_material(f"{name}_Head", None, color or [0.92, 0.92, 0.86], roughness=0.6)
     stem_mat = _tex_material(f"{name}_Stem", None, [0.14, 0.26, 0.07], roughness=0.9)
+    stem_mesh = _prim_mesh_once("cone", "FlowerStemMesh", vertices=6)
+    if not stem_mesh.materials:
+        stem_mesh.materials.append(stem_mat)
+    head_mesh = _prim_mesh_once("ico", "FlowerHeadMesh", subdivisions=1)
+    if not head_mesh.materials:
+        head_mesh.materials.append(head_mat)
     made = []
     for i in range(count):
         x, y = rnd.uniform(xmin, xmax), rnd.uniform(ymin, ymax)
         z = _ground_z(x, y)
         h = rnd.uniform(hmin, hmax)
-        st = add_primitive("cone", f"{name}_{i:02d}_Stem", [x, y, z + h / 2],
-                           scale=[0.008, 0.008, h / 2], size=1.0)
-        so = _obj(st["object"] if "object" in st else st["name"])
-        so.data.materials.append(stem_mat)
-        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.035,
-                                              location=(x, y, z + h))
-        hd = bpy.context.active_object
-        hd.name = f"{name}_{i:02d}_Head"
-        hd.scale = (1.0, 1.0, 0.55)  # flattened umbel, not a ball
-        hd.data.materials.append(head_mat)
+        so = bpy.data.objects.new(f"{name}_{i:02d}_Stem", stem_mesh)
+        _scene().collection.objects.link(so)
+        so.location = (x, y, z + h / 2)
+        so.scale = (0.008, 0.008, h / 2)
+        hd = bpy.data.objects.new(f"{name}_{i:02d}_Head", head_mesh)
+        _scene().collection.objects.link(hd)
+        hd.location = (x, y, z + h)
+        hd.scale = (0.035, 0.035, 0.02)  # flattened umbel, not a ball
         made += [so.name, hd.name]
     return {"flowers": made, "count": count}
 
