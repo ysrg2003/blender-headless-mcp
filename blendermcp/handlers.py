@@ -1458,8 +1458,10 @@ def render_settings(engine: str = "CYCLES", samples: int = 32, denoise: bool = T
 
 def render_frame(path: str, frame: int | None = None, engine: str | None = None, samples: int | None = None) -> dict:
     """Render one still image (png, or jpg by extension). path: output file. frame: scene frame to render
-    (omit = current). engine/samples: override for this render (CYCLES works headless on CPU; EEVEE needs a
-    GPU; Workbench is instant). Use it for probe stills before committing to render_animation, or call
+    (omit = current). engine/samples: override for this render. HEADLESS ENGINE RULE: only CYCLES (CPU) is safe without a GPU -
+    both EEVEE and BLENDER_WORKBENCH need an OpenGL context and CRASH the Blender process on GPU-less
+    machines (CI runners included); a crash kills the bridge and loses scene state, so never probe-render
+    with them unless you know a GPU/GL context exists. Use it for probe stills before committing to render_animation, or call
     validate_frames to probe + artifact-check in one go."""
     sc = _scene()
     if engine:
