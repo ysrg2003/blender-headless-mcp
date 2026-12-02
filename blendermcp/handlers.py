@@ -1,0 +1,1459 @@
+"""Handlers that run INSIDE Blender (blender -b -P worker.py).
+
+Every public function (no leading underscore) becomes an MCP tool: its signature, type hints and docstring are read
+from this file by the server with `ast`, so there is one definition per tool. Return JSON-serializable values.
+Angles are in degrees at the API surface. Frame numbers are scene frames.
+"""
+import contextlib
+import glob
+import io
+import math
+import os
+import shutil
+
+import bpy
+from mathutils import Euler, Matrix, Vector
+
+PRESETS = {"9:16": (1080, 1920), "1:1": (1080, 1080), "4:5": (1080, 1350), "16:9": (1920, 1080),
+           "16:9-720p": (1280, 720), "4k": (3840, 2160)}
+
+
+# ----------------------------------------------------------------------------- helpers
+
+def _obj(name):
+    o = bpy.data.objects.get(name)
+    if o is None:
+        raise ValueError(f"no object named {name!r}; see list_objects")
+    return o
+
+
+def _scene():
+    return bpy.context.scene
+
+
+def _link(o, collection=None):
+    (collection or _scene().collection).objects.link(o)
+    bpy.context.view_layer.update()
+    return o
+
+
+def _deg(v):
+    return [math.radians(x) for x in v]
+
+
+def _vec3(v, default=(0.0, 0.0, 0.0)):
+    if v is None:
+        return list(default)
+    if len(v) != 3:
+        raise ValueError("expected 3 numbers [x, y, z]")
+    return [float(x) for x in v]
+
+
+def _info(o):
+    d = {"name": o.name, "type": o.type, "location": [round(x, 4) for x in o.location],
+         "rotation_deg": [round(math.degrees(x), 3) for x in o.rotation_euler],
+         "scale": [round(x, 4) for x in o.scale], "parent": o.parent.name if o.parent else None}
+    if o.type == "MESH":
+        d["vertices"], d["faces"] = len(o.data.vertices), len(o.data.polygons)
+    if o.modifiers:
+        d["modifiers"] = [m.name for m in o.modifiers]
+    return d
+
+
+def _activate(o):
+    for x in bpy.context.view_layer.objects:
+        x.select_set(False)
+    if o.name not in bpy.context.view_layer.objects:
+        raise ValueError(f"{o.name} is not in the active scene")
+    bpy.context.view_layer.objects.active = o
+    o.select_set(True)
+
+
+def _mode(o, mode):
+    _activate(o)
+    if o.mode != mode:
+        bpy.ops.object.mode_set(mode=mode)
+
+
+def _fcurves(idb):
+    """All F-curves of an ID, for both the classic and the layered (4.4+/5.x) action API."""
+    ad = idb.animation_data
+    if not ad or not ad.action:
+        return []
+    act = ad.action
+    if hasattr(act, "fcurves"):
+        return list(act.fcurves)
+    out = []
+    for layer in act.layers:
+        for strip in layer.strips:
+            for cb in getattr(strip, "channelbags", []):
+                out += list(cb.fcurves)
+    return out
+
+
+def _set_interp(idb, interpolation, easing=None, data_path=None):
+    n = 0
+    for fc in _fcurves(idb):
+        if data_path and fc.data_path != data_path:
+            continue
+        for kp in fc.keyframe_points:
+            kp.interpolation = interpolation
+            if easing:
+                kp.easing = easing
+            n += 1
+    return n
+
+
+# ----------------------------------------------------------------------------- scene
+
+def new_scene(preset: str = "16:9", fps: int = 30, frame_end: int = 120, clear_color: list[float] | None = None) -> dict:
+    """Start an empty scene (discards the current one). preset: 9:16, 1:1, 4:5, 16:9, 16:9-720p, 4k."""
+    if preset not in PRESETS:
+        raise ValueError(f"unknown preset {preset!r}; choose from {sorted(PRESETS)}")
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc = _scene()
+    sc.render.resolution_x, sc.render.resolution_y = PRESETS[preset]
+    sc.render.resolution_percentage = 100
+    sc.render.fps = fps
+    sc.frame_start, sc.frame_end = 1, frame_end
+    sc.world = bpy.data.worlds.new("World")
+    set_world(clear_color or [0.05, 0.05, 0.07], 1.0)
+    return scene_info()
+
+
+def save_scene(path: str) -> dict:
+    """Save the scene as a .blend file."""
+    path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    return {"saved": path}
+
+
+def open_scene(path: str) -> dict:
+    """Open an existing .blend file."""
+    bpy.ops.wm.open_mainfile(filepath=os.path.abspath(path))
+    return scene_info()
+
+
+def scene_info() -> dict:
+    """Summary of the scene: size, fps, frame range, active camera, objects, materials, camera-cut markers."""
+    sc = _scene()
+    return {"resolution": [sc.render.resolution_x, sc.render.resolution_y], "fps": sc.render.fps,
+            "frame_range": [sc.frame_start, sc.frame_end], "engine": sc.render.engine,
+            "camera": sc.camera.name if sc.camera else None,
+            "objects": [{"name": o.name, "type": o.type} for o in sc.objects],
+            "materials": [m.name for m in bpy.data.materials],
+            "markers": [{"frame": m.frame, "name": m.name, "camera": m.camera.name if m.camera else None}
+                        for m in sc.timeline_markers]}
+
+
+def set_scene(fps: int | None = None, frame_start: int | None = None, frame_end: int | None = None,
+              preset: str | None = None, width: int | None = None, height: int | None = None,
+              current_frame: int | None = None) -> dict:
+    """Change fps, frame range, canvas size (by preset or width/height) or current frame."""
+    sc = _scene()
+    if preset:
+        if preset not in PRESETS:
+            raise ValueError(f"unknown preset {preset!r}")
+        sc.render.resolution_x, sc.render.resolution_y = PRESETS[preset]
+    if width:
+        sc.render.resolution_x = width
+    if height:
+        sc.render.resolution_y = height
+    if fps:
+        sc.render.fps = fps
+    if frame_start is not None:
+        sc.frame_start = frame_start
+    if frame_end is not None:
+        sc.frame_end = frame_end
+    if current_frame is not None:
+        sc.frame_set(current_frame)
+    return scene_info()
+
+
+def set_world(color: list[float], strength: float = 1.0) -> dict:
+    """Set the background/ambient colour (RGB 0-1) and strength."""
+    sc = _scene()
+    if sc.world is None:
+        sc.world = bpy.data.worlds.new("World")
+    w = sc.world
+    w.use_nodes = True
+    nt = w.node_tree
+    bg = nt.nodes.get("Background") or nt.nodes.new("ShaderNodeBackground")
+    bg.inputs["Color"].default_value = (*color[:3], 1.0)
+    bg.inputs["Strength"].default_value = strength
+    out = nt.nodes.get("World Output") or nt.nodes.new("ShaderNodeOutputWorld")
+    if not bg.outputs["Background"].links:
+        nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+    return {"world_color": color, "strength": strength}
+
+
+# ----------------------------------------------------------------------------- objects
+
+_PRIMS = {
+    "cube": lambda s: bpy.ops.mesh.primitive_cube_add(size=s),
+    "plane": lambda s: bpy.ops.mesh.primitive_plane_add(size=s),
+    "sphere": lambda s: bpy.ops.mesh.primitive_uv_sphere_add(radius=s / 2),
+    "ico_sphere": lambda s: bpy.ops.mesh.primitive_ico_sphere_add(radius=s / 2, subdivisions=3),
+    "cylinder": lambda s: bpy.ops.mesh.primitive_cylinder_add(radius=s / 2, depth=s),
+    "cone": lambda s: bpy.ops.mesh.primitive_cone_add(radius1=s / 2, depth=s),
+    "torus": lambda s: bpy.ops.mesh.primitive_torus_add(major_radius=s / 2, minor_radius=s / 8),
+    "circle": lambda s: bpy.ops.mesh.primitive_circle_add(radius=s / 2),
+    "grid": lambda s: bpy.ops.mesh.primitive_grid_add(size=s),
+    "monkey": lambda s: bpy.ops.mesh.primitive_monkey_add(size=s),
+}
+
+
+def add_primitive(kind: str = "cube", name: str | None = None, location: list[float] | None = None,
+                  rotation_deg: list[float] | None = None, scale: list[float] | None = None, size: float = 2.0,
+                  smooth: bool = False) -> dict:
+    """Add a mesh primitive: cube, plane, sphere, ico_sphere, cylinder, cone, torus, circle, grid, monkey."""
+    if kind not in _PRIMS:
+        raise ValueError(f"unknown primitive {kind!r}; choose from {sorted(_PRIMS)}")
+    _PRIMS[kind](size)
+    o = bpy.context.active_object
+    if name:
+        o.name = name
+    o.location = _vec3(location)
+    o.rotation_euler = _deg(_vec3(rotation_deg))
+    o.scale = _vec3(scale, (1, 1, 1))
+    if smooth:
+        for p in o.data.polygons:
+            p.use_smooth = True
+    return _info(o)
+
+
+def list_objects(type: str | None = None) -> list:
+    """List objects (optionally only one type: MESH, CAMERA, LIGHT, ARMATURE, CURVE, FONT, EMPTY)."""
+    return [_info(o) for o in _scene().objects if not type or o.type == type.upper()]
+
+
+def get_object(name: str) -> dict:
+    """Detailed info for one object, including materials, constraints and animation."""
+    o = _obj(name)
+    d = _info(o)
+    d["materials"] = [s.material.name for s in o.material_slots if s.material]
+    d["constraints"] = [c.type for c in o.constraints]
+    d["animated"] = bool(_fcurves(o))
+    d["dimensions"] = [round(x, 4) for x in o.dimensions]
+    return d
+
+
+def set_transform(name: str, location: list[float] | None = None, rotation_deg: list[float] | None = None,
+                  scale: list[float] | None = None, frame: int | None = None) -> dict:
+    """Set location/rotation/scale. With `frame`, also insert keyframes for what you set."""
+    o = _obj(name)
+    if location is not None:
+        o.location = _vec3(location)
+    if rotation_deg is not None:
+        o.rotation_euler = _deg(_vec3(rotation_deg))
+    if scale is not None:
+        o.scale = _vec3(scale)
+    if frame is not None:
+        for val, path in ((location, "location"), (rotation_deg, "rotation_euler"), (scale, "scale")):
+            if val is not None:
+                o.keyframe_insert(data_path=path, frame=frame)
+    return _info(o)
+
+
+def delete_object(name: str) -> dict:
+    """Delete an object."""
+    bpy.data.objects.remove(_obj(name), do_unlink=True)
+    return {"deleted": name}
+
+
+def duplicate_object(name: str, new_name: str | None = None, linked: bool = False,
+                     offset: list[float] | None = None) -> dict:
+    """Copy an object (linked=True shares mesh data)."""
+    o = _obj(name)
+    c = o.copy()
+    if o.data is not None and not linked:
+        c.data = o.data.copy()
+    if new_name:
+        c.name = new_name
+    _link(c, o.users_collection[0] if o.users_collection else None)
+    c.location = Vector(o.location) + Vector(_vec3(offset))
+    return _info(c)
+
+
+def parent_object(child: str, parent: str, keep_transform: bool = True) -> dict:
+    """Parent one object to another."""
+    c, p = _obj(child), _obj(parent)
+    mw = c.matrix_world.copy()
+    c.parent = p
+    if keep_transform:
+        c.matrix_parent_inverse = p.matrix_world.inverted()
+        c.matrix_world = mw
+    return _info(c)
+
+
+def add_empty(name: str = "Empty", location: list[float] | None = None, display: str = "PLAIN_AXES") -> dict:
+    """Add an empty (a pivot or target). display: PLAIN_AXES, ARROWS, SINGLE_ARROW, CIRCLE, CUBE, SPHERE, CONE."""
+    o = bpy.data.objects.new(name, None)
+    o.empty_display_type = display
+    o.location = _vec3(location)
+    _link(o)
+    return _info(o)
+
+
+def import_model(path: str, name_prefix: str = "") -> dict:
+    """Import .glb/.gltf/.obj/.fbx/.stl/.ply into the scene."""
+    path = os.path.abspath(path)
+    ext = os.path.splitext(path)[1].lower()
+    before = set(bpy.data.objects.keys())
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=path)
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=path)
+    elif ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=path)
+    elif ext == ".stl":
+        bpy.ops.wm.stl_import(filepath=path)
+    elif ext == ".ply":
+        bpy.ops.wm.ply_import(filepath=path)
+    else:
+        raise ValueError(f"unsupported format {ext}")
+    new = [bpy.data.objects[n] for n in bpy.data.objects.keys() if n not in before]
+    if name_prefix:
+        for o in new:
+            o.name = name_prefix + o.name
+    return {"imported": [o.name for o in new]}
+
+
+def export_model(path: str, selected_only: bool = False) -> dict:
+    """Export the scene as .glb/.gltf/.obj/.fbx."""
+    path = os.path.abspath(path)
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".glb", ".gltf"):
+        bpy.ops.export_scene.gltf(filepath=path, use_selection=selected_only)
+    elif ext == ".obj":
+        bpy.ops.wm.obj_export(filepath=path, export_selected_objects=selected_only)
+    elif ext == ".fbx":
+        bpy.ops.export_scene.fbx(filepath=path, use_selection=selected_only)
+    else:
+        raise ValueError(f"unsupported format {ext}")
+    return {"exported": path}
+
+
+# ----------------------------------------------------------------------------- modeling
+
+def create_mesh(name: str, vertices: list[list[float]], faces: list[list[int]] | None = None,
+                edges: list[list[int]] | None = None, location: list[float] | None = None) -> dict:
+    """Build a mesh from raw vertex/face (or edge) lists."""
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([tuple(v) for v in vertices], [tuple(e) for e in (edges or [])], [tuple(f) for f in (faces or [])])
+    me.update()
+    o = bpy.data.objects.new(name, me)
+    o.location = _vec3(location)
+    _link(o)
+    return _info(o)
+
+
+def mesh_op(object: str, op: str, indices: list[int] | None = None, amount: float = 0.1, segments: int = 1,
+            vector: list[float] | None = None, cuts: int = 1) -> dict:
+    """Edit a mesh with bmesh. op: extrude_faces (indices=face ids, amount=distance along normal), inset_faces,
+    bevel_edges (indices=edge ids, all edges if empty), subdivide (cuts), merge_by_distance, flip_normals,
+    recalc_normals, triangulate, delete_faces, translate_verts (indices, vector), smooth_shading, flat_shading."""
+    import bmesh
+    o = _obj(object)
+    if o.type != "MESH":
+        raise ValueError("object is not a mesh")
+    bm = bmesh.new()
+    bm.from_mesh(o.data)
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    try:
+        faces = [bm.faces[i] for i in (indices or [])] if op in ("extrude_faces", "inset_faces", "delete_faces") else []
+        if op == "extrude_faces":
+            res = bmesh.ops.extrude_discrete_faces(bm, faces=faces)
+            for f in res["faces"]:
+                bmesh.ops.translate(bm, vec=f.normal * amount, verts=f.verts)
+        elif op == "inset_faces":
+            bmesh.ops.inset_region(bm, faces=faces, thickness=amount, depth=0.0)
+        elif op == "delete_faces":
+            bmesh.ops.delete(bm, geom=faces, context="FACES")
+        elif op == "bevel_edges":
+            edges = [bm.edges[i] for i in indices] if indices else list(bm.edges)
+            bmesh.ops.bevel(bm, geom=edges, offset=amount, segments=segments, affect="EDGES")
+        elif op == "subdivide":
+            bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=cuts, use_grid_fill=True)
+        elif op == "merge_by_distance":
+            bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=amount)
+        elif op == "flip_normals":
+            bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+        elif op == "recalc_normals":
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        elif op == "triangulate":
+            bmesh.ops.triangulate(bm, faces=list(bm.faces))
+        elif op == "translate_verts":
+            bmesh.ops.translate(bm, vec=Vector(_vec3(vector)), verts=[bm.verts[i] for i in (indices or [])])
+        elif op in ("smooth_shading", "flat_shading"):
+            for f in bm.faces:
+                f.smooth = op == "smooth_shading"
+        else:
+            raise ValueError("unknown op; see the docstring for the list")
+        bm.to_mesh(o.data)
+    finally:
+        bm.free()
+    o.data.update()
+    return _info(o)
+
+
+_MODS = {"subsurf": "SUBSURF", "mirror": "MIRROR", "array": "ARRAY", "solidify": "SOLIDIFY", "bevel": "BEVEL",
+         "boolean": "BOOLEAN", "displace": "DISPLACE", "screw": "SCREW", "wireframe": "WIREFRAME",
+         "decimate": "DECIMATE", "remesh": "REMESH", "smooth": "SMOOTH", "simple_deform": "SIMPLE_DEFORM",
+         "wave": "WAVE", "curve": "CURVE", "lattice": "LATTICE", "shrinkwrap": "SHRINKWRAP", "skin": "SKIN",
+         "triangulate": "TRIANGULATE", "weld": "WELD", "edge_split": "EDGE_SPLIT", "cast": "CAST",
+         "ocean": "OCEAN", "build": "BUILD", "explode": "EXPLODE"}
+
+
+def add_modifier(object: str, type: str, name: str | None = None, properties: dict | None = None) -> dict:
+    """Add a modifier. type: subsurf, mirror, array, solidify, bevel, boolean, displace, screw, wireframe, decimate,
+    remesh, smooth, simple_deform, wave, curve, lattice, shrinkwrap, skin, triangulate, weld, edge_split, cast, ocean,
+    build, explode (or any Blender modifier type id). properties: modifier properties by name, e.g. {"levels": 2} or
+    {"operation": "DIFFERENCE", "object": "Cube2"} (object-valued properties accept an object name)."""
+    o = _obj(object)
+    t = _MODS.get(type.lower(), type.upper())
+    m = o.modifiers.new(name or type.title(), t)
+    for k, v in (properties or {}).items():
+        if not hasattr(m, k):
+            o.modifiers.remove(m)
+            raise ValueError(f"{t} modifier has no property {k!r}; use bpy_describe('bpy.types.{m.__class__.__name__}')")
+        if isinstance(v, str) and v in bpy.data.objects and k in (
+                "object", "target", "offset_object", "mirror_object", "auxiliary_target"):
+            v = bpy.data.objects[v]
+        setattr(m, k, v)
+    return {"object": o.name, "modifier": m.name, "type": m.type}
+
+
+def apply_modifier(object: str, modifier: str) -> dict:
+    """Apply a modifier permanently."""
+    o = _obj(object)
+    _activate(o)
+    bpy.ops.object.modifier_apply(modifier=modifier)
+    return _info(o)
+
+
+def remove_modifier(object: str, modifier: str) -> dict:
+    """Remove a modifier."""
+    o = _obj(object)
+    o.modifiers.remove(o.modifiers[modifier])
+    return _info(o)
+
+
+def add_curve(name: str, points: list[list[float]], kind: str = "BEZIER", bevel_depth: float = 0.0,
+              cyclic: bool = False, location: list[float] | None = None) -> dict:
+    """Create a curve through points (kind: BEZIER, POLY, NURBS). bevel_depth > 0 gives it thickness (tubes, ribbons)."""
+    cu = bpy.data.curves.new(name, "CURVE")
+    cu.dimensions = "3D"
+    cu.bevel_depth = bevel_depth
+    sp = cu.splines.new(kind.upper())
+    if kind.upper() == "BEZIER":
+        sp.bezier_points.add(len(points) - 1)
+        for bp, p in zip(sp.bezier_points, points):
+            bp.co = p
+            bp.handle_left_type = bp.handle_right_type = "AUTO"
+    else:
+        sp.points.add(len(points) - 1)
+        for pt, p in zip(sp.points, points):
+            pt.co = (*p, 1.0)
+    sp.use_cyclic_u = cyclic
+    o = bpy.data.objects.new(name, cu)
+    o.location = _vec3(location)
+    _link(o)
+    return _info(o)
+
+
+def convert_to_mesh(object: str) -> dict:
+    """Convert a curve/text object to a mesh."""
+    o = _obj(object)
+    _activate(o)
+    bpy.ops.object.convert(target="MESH")
+    return _info(bpy.context.active_object)
+
+
+# ----------------------------------------------------------------------------- geometry nodes
+
+_GN_PREFIXES = ("GeometryNode", "FunctionNode", "ShaderNodeMath", "ShaderNodeVectorMath", "ShaderNodeMapRange",
+                "ShaderNodeValue", "ShaderNodeTexNoise", "ShaderNodeClamp", "ShaderNodeCombineXYZ",
+                "ShaderNodeSeparateXYZ", "ShaderNodeTexVoronoi", "ShaderNodeTexWave", "ShaderNodeTexGradient",
+                "ShaderNodeMix", "ShaderNodeFloatCurve", "ShaderNodeTexWhiteNoise", "ShaderNodeRGBCurve")
+
+
+def gn_node_types(filter: str = "") -> list:
+    """List Geometry Nodes node type names (bpy class names to pass to gn_add_node), optionally filtered by substring."""
+    # 5.x registers node RNA lazily, so force registration via getattr on dir(bpy.types) names.
+    names = set()
+    for n in dir(bpy.types):
+        if n.startswith(_GN_PREFIXES) and filter.lower() in n.lower():
+            try:
+                getattr(bpy.types, n)
+            except Exception:
+                continue
+            names.add(n)
+    return sorted(names)
+
+
+def gn_new(name: str, object: str | None = None) -> dict:
+    """Create a Geometry Nodes tree (with Geometry in/out) and optionally attach it to an object as a modifier."""
+    tree = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    tree.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    tree.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    gi = tree.nodes.new("NodeGroupInput")
+    gi.name = "Group Input"
+    gi.location = (-600, 0)
+    go = tree.nodes.new("NodeGroupOutput")
+    go.name = "Group Output"
+    go.location = (600, 0)
+    res = {"tree": tree.name}
+    if object:
+        o = _obj(object)
+        m = o.modifiers.new(name, "NODES")
+        m.node_group = tree
+        res.update(object=o.name, modifier=m.name)
+    return res
+
+
+def _tree(name):
+    t = bpy.data.node_groups.get(name)
+    if t is None:
+        raise ValueError(f"no node group {name!r}")
+    return t
+
+
+def _sock(sockets, ref):
+    if isinstance(ref, int):
+        return sockets[ref]
+    for s in sockets:
+        if s.identifier == ref or s.name == ref:
+            return s
+    raise ValueError(f"no socket {ref!r}; available: {[s.name for s in sockets]}")
+
+
+def gn_add_node(tree: str, node_type: str, name: str | None = None, location: list[float] | None = None,
+                properties: dict | None = None, inputs: dict | None = None) -> dict:
+    """Add a node to a tree. node_type is a class name from gn_node_types (e.g. GeometryNodeDistributePointsOnFaces).
+    properties: node attributes (e.g. {"distribute_method": "POISSON"}). inputs: socket defaults by name
+    (object-valued sockets accept an object name)."""
+    t = _tree(tree)
+    n = t.nodes.new(node_type)
+    if name:
+        n.name = name
+    if location:
+        n.location = location[:2]
+    for k, v in (properties or {}).items():
+        setattr(n, k, v)
+    for k, v in (inputs or {}).items():
+        gn_set_input(tree, n.name, k, v)
+    return {"node": n.name, "inputs": [s.name for s in n.inputs], "outputs": [s.name for s in n.outputs]}
+
+
+def gn_set_input(tree: str, node: str, socket: str, value) -> dict:
+    """Set an unlinked input socket's default value on a node."""
+    t = _tree(tree)
+    s = _sock(t.nodes[node].inputs, socket)
+    if isinstance(value, str) and value in bpy.data.objects:
+        value = bpy.data.objects[value]
+    elif isinstance(value, str) and value in bpy.data.materials:
+        value = bpy.data.materials[value]
+    s.default_value = value
+    return {"node": node, "socket": s.name}
+
+
+def gn_link(tree: str, from_node: str, from_socket: str, to_node: str, to_socket: str) -> dict:
+    """Connect an output socket to an input socket (sockets by name or index)."""
+    t = _tree(tree)
+    a = _sock(t.nodes[from_node].outputs, from_socket)
+    b = _sock(t.nodes[to_node].inputs, to_socket)
+    t.links.new(a, b)
+    return {"linked": f"{from_node}.{a.name} -> {to_node}.{b.name}"}
+
+
+def gn_expose_input(tree: str, name: str, socket_type: str = "NodeSocketFloat", default=None,
+                    min_value: float | None = None, max_value: float | None = None) -> dict:
+    """Add a user-facing input to the tree (appears on the modifier). socket_type: NodeSocketFloat, NodeSocketInt,
+    NodeSocketVector, NodeSocketBool, NodeSocketObject, NodeSocketMaterial, NodeSocketColor."""
+    t = _tree(tree)
+    s = t.interface.new_socket(name, in_out="INPUT", socket_type=socket_type)
+    if default is not None:
+        s.default_value = default
+    if min_value is not None and hasattr(s, "min_value"):
+        s.min_value = min_value
+    if max_value is not None and hasattr(s, "max_value"):
+        s.max_value = max_value
+    return {"input": name, "identifier": s.identifier}
+
+
+def gn_set_modifier_input(object: str, modifier: str, input: str, value, frame: int | None = None) -> dict:
+    """Set an exposed tree input on an object's Geometry Nodes modifier (keyframe it with `frame`)."""
+    o = _obj(object)
+    m = o.modifiers[modifier]
+    ident = None
+    for it in m.node_group.interface.items_tree:
+        if getattr(it, "in_out", "") == "INPUT" and it.name == input:
+            ident = it.identifier
+    if ident is None:
+        raise ValueError(f"tree has no exposed input {input!r}")
+    if isinstance(value, str) and value in bpy.data.objects:
+        value = bpy.data.objects[value]
+    m[ident] = value
+    if frame is not None:
+        m.keyframe_insert(f'["{ident}"]', frame=frame)
+    o.update_tag()
+    return {"object": object, "input": input}
+
+
+def gn_describe(tree: str) -> dict:
+    """List nodes (with sockets) and links of a tree."""
+    t = _tree(tree)
+    return {"nodes": [{"name": n.name, "type": n.bl_idname, "inputs": [s.name for s in n.inputs],
+                       "outputs": [s.name for s in n.outputs]} for n in t.nodes],
+            "links": [f"{lk.from_node.name}.{lk.from_socket.name} -> {lk.to_node.name}.{lk.to_socket.name}"
+                      for lk in t.links]}
+
+
+def gn_preset(object: str, preset: str, instance_object: str | None = None, density: float = 20.0,
+              seed: int = 0, scale_min: float = 0.5, scale_max: float = 1.2, strength: float = 0.3,
+              noise_scale: float = 3.0) -> dict:
+    """Attach a ready-made procedural setup. preset: scatter (instances of `instance_object` over the surface of
+    `object`, keeps the original), noise_displace (organic noise displacement of vertices)."""
+    o = _obj(object)
+    if preset == "scatter":
+        if not instance_object:
+            raise ValueError("scatter needs instance_object")
+        info = gn_new(f"GN_scatter_{o.name}", object)
+        t = info["tree"]
+        tr = bpy.data.node_groups[t]
+        gn_add_node(t, "GeometryNodeDistributePointsOnFaces", name="dist", location=[-300, 100],
+                    properties={"distribute_method": "RANDOM"}, inputs={"Density": density, "Seed": seed})
+        gn_add_node(t, "GeometryNodeObjectInfo", name="objinfo", location=[-300, -200],
+                    properties={"transform_space": "RELATIVE"}, inputs={"Object": instance_object, "As Instance": True})
+        gn_add_node(t, "FunctionNodeRandomValue", name="rand", location=[-300, -400],
+                    properties={"data_type": "FLOAT"})
+        for s in tr.nodes["rand"].inputs:
+            if s.type == "VALUE" and s.name == "Min":
+                s.default_value = scale_min
+            if s.type == "VALUE" and s.name == "Max":
+                s.default_value = scale_max
+        gn_add_node(t, "GeometryNodeInstanceOnPoints", name="inst", location=[0, 0])
+        gn_add_node(t, "GeometryNodeJoinGeometry", name="join", location=[300, 0])
+        gn_link(t, "Group Input", "Geometry", "dist", "Mesh")
+        gn_link(t, "dist", "Points", "inst", "Points")
+        gn_link(t, "dist", "Rotation", "inst", "Rotation")
+        gn_link(t, "objinfo", "Geometry", "inst", "Instance")
+        rand_out = [s for s in tr.nodes["rand"].outputs if s.type == "VALUE" and s.enabled][0]
+        tr.links.new(rand_out, _sock(tr.nodes["inst"].inputs, "Scale"))
+        gn_link(t, "Group Input", "Geometry", "join", "Geometry")
+        gn_link(t, "inst", "Instances", "join", "Geometry")
+        gn_link(t, "join", "Geometry", "Group Output", "Geometry")
+        # RELATIVE transform space keeps the source's offset from the target; snap the source onto the target so
+        # instances land on the surface (the source itself usually ends up hidden inside the target).
+        src = _obj(instance_object)
+        src.location = o.location
+        return {"tree": t, "modifier": info["modifier"]}
+    if preset == "noise_displace":
+        info = gn_new(f"GN_noise_{o.name}", object)
+        t = info["tree"]
+        tr = bpy.data.node_groups[t]
+        noise = tr.nodes.new("ShaderNodeTexNoise")
+        noise.name = "noise"
+        noise.inputs["Scale"].default_value = noise_scale
+        nrm = tr.nodes.new("GeometryNodeInputNormal")
+        nrm.name = "normal"
+        centre = tr.nodes.new("ShaderNodeMath")
+        centre.name = "centre"
+        centre.operation = "SUBTRACT"
+        centre.inputs[1].default_value = 0.5
+        mul = tr.nodes.new("ShaderNodeVectorMath")
+        mul.name = "scalevec"
+        mul.operation = "SCALE"
+        setp = tr.nodes.new("GeometryNodeSetPosition")
+        setp.name = "setpos"
+        tr.links.new(noise.outputs["Fac"], centre.inputs[0])
+        tr.links.new(nrm.outputs["Normal"], mul.inputs[0])
+        amp = tr.nodes.new("ShaderNodeMath")
+        amp.name = "amp"
+        amp.operation = "MULTIPLY"
+        amp.inputs[1].default_value = strength
+        tr.links.new(centre.outputs[0], amp.inputs[0])
+        tr.links.new(amp.outputs[0], _sock(mul.inputs, "Scale"))
+        tr.links.new(mul.outputs["Vector"], setp.inputs["Offset"])
+        gn_link(t, "Group Input", "Geometry", "setpos", "Geometry")
+        gn_link(t, "setpos", "Geometry", "Group Output", "Geometry")
+        return {"tree": t, "modifier": info["modifier"]}
+    raise ValueError("unknown preset; choose scatter or noise_displace")
+
+
+# ----------------------------------------------------------------------------- materials, lights
+
+def create_material(name: str, base_color: list[float] | None = None, metallic: float = 0.0, roughness: float = 0.5,
+                    emission_color: list[float] | None = None, emission_strength: float = 0.0,
+                    alpha: float = 1.0, image_path: str | None = None) -> dict:
+    """Create a Principled BSDF material (colour RGB 0-1). image_path adds an image texture as base colour."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    bsdf = m.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = (*(base_color or [0.8, 0.8, 0.8])[:3], 1.0)
+    bsdf.inputs["Metallic"].default_value = metallic
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["Alpha"].default_value = alpha
+    if emission_color is not None or emission_strength:
+        bsdf.inputs["Emission Color"].default_value = (*(emission_color or [1, 1, 1])[:3], 1.0)
+        bsdf.inputs["Emission Strength"].default_value = emission_strength
+    if image_path:
+        tex = m.node_tree.nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images.load(os.path.abspath(image_path))
+        m.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    return {"material": m.name}
+
+
+def assign_material(object: str, material: str, slot: int = 0) -> dict:
+    """Assign a material to an object (mesh, curve or text)."""
+    o = _obj(object)
+    m = bpy.data.materials.get(material)
+    if m is None:
+        raise ValueError(f"no material {material!r}")
+    while len(o.data.materials) <= slot:
+        o.data.materials.append(None)
+    o.data.materials[slot] = m
+    return {"object": object, "material": material}
+
+
+def update_material(material: str, base_color: list[float] | None = None, metallic: float | None = None,
+                    roughness: float | None = None, emission_strength: float | None = None,
+                    frame: int | None = None) -> dict:
+    """Change material values; with `frame`, keyframe them (animated colour/emission)."""
+    m = bpy.data.materials[material]
+    b = m.node_tree.nodes["Principled BSDF"]
+
+    def setv(name, v):
+        sock = b.inputs[name]
+        sock.default_value = v
+        if frame is not None:
+            sock.keyframe_insert("default_value", frame=frame)
+
+    if base_color is not None:
+        setv("Base Color", (*base_color[:3], 1.0))
+    if metallic is not None:
+        setv("Metallic", metallic)
+    if roughness is not None:
+        setv("Roughness", roughness)
+    if emission_strength is not None:
+        setv("Emission Strength", emission_strength)
+    return {"material": material}
+
+
+def add_light(name: str = "Light", type: str = "AREA", location: list[float] | None = None,
+              rotation_deg: list[float] | None = None, energy: float = 500.0, color: list[float] | None = None,
+              size: float = 2.0, look_at: list[float] | None = None) -> dict:
+    """Add a light. type: POINT, SUN, SPOT, AREA. energy is watts (SUN: strength). look_at aims it at a point."""
+    li = bpy.data.lights.new(name, type.upper())
+    li.energy = energy
+    li.color = (color or [1, 1, 1])[:3]
+    if hasattr(li, "size"):
+        li.size = size
+    o = bpy.data.objects.new(name, li)
+    o.location = _vec3(location, (4, -4, 6))
+    o.rotation_euler = _deg(_vec3(rotation_deg))
+    _link(o)
+    if look_at:
+        o.rotation_euler = (Vector(look_at) - o.location).to_track_quat("-Z", "Y").to_euler()
+    return _info(o)
+
+
+def three_point_lighting(target: list[float] | None = None, strength: float = 1.0) -> dict:
+    """Add key, fill and rim area lights aimed at a target point."""
+    t = _vec3(target)
+    out = []
+    for nm, loc, e in (("Key", (4, -4, 5), 800), ("Fill", (-5, -3, 2), 250), ("Rim", (0, 5, 4), 500)):
+        out.append(add_light(nm, "AREA", [t[0] + loc[0], t[1] + loc[1], t[2] + loc[2]], energy=e * strength,
+                             size=3.0, look_at=t)["name"])
+    return {"lights": out}
+
+
+# ----------------------------------------------------------------------------- text
+
+def add_text(body: str, name: str = "Text", location: list[float] | None = None, size: float = 1.0,
+             extrude: float = 0.0, bevel: float = 0.0, align: str = "CENTER", font_path: str | None = None,
+             rotation_deg: list[float] | None = None) -> dict:
+    """Add a 3D text object. extrude gives depth. align: LEFT, CENTER, RIGHT. Default rotation stands the text up
+    facing -Y so a front camera reads it."""
+    cu = bpy.data.curves.new(name, "FONT")
+    cu.body = body
+    cu.size = size
+    cu.extrude = extrude
+    cu.bevel_depth = bevel
+    cu.align_x = align.upper()
+    if font_path:
+        cu.font = bpy.data.fonts.load(os.path.abspath(font_path))
+    o = bpy.data.objects.new(name, cu)
+    o.location = _vec3(location)
+    o.rotation_euler = _deg(_vec3(rotation_deg, (90, 0, 0)))
+    _link(o)
+    return _info(o)
+
+
+def kinetic_text(body: str, style: str = "pop", start_frame: int = 1, frames_per_letter: int = 2,
+                 location: list[float] | None = None, size: float = 1.0, extrude: float = 0.05,
+                 material: str | None = None, name: str = "KText") -> dict:
+    """Per-letter animated text. style: pop (scale overshoot), rise (slide up while growing), drop (fall in with
+    bounce), typewriter (letters appear one by one). One text object per letter, parented to an empty."""
+    if style not in ("pop", "rise", "drop", "typewriter"):
+        raise ValueError("style must be pop, rise, drop or typewriter")
+    root = bpy.data.objects.new(name, None)
+    root.location = _vec3(location)
+    _link(root)
+    cursor = 0.0
+    letters = []
+    mat = bpy.data.materials.get(material) if material else None
+    for i, ch in enumerate(body):
+        if ch == " ":
+            cursor += size * 0.45
+            continue
+        cu = bpy.data.curves.new(f"{name}_{i}", "FONT")
+        cu.body, cu.size, cu.extrude, cu.align_x = ch, size, extrude, "LEFT"
+        o = bpy.data.objects.new(f"{name}_{i}", cu)
+        o.rotation_euler = _deg((90, 0, 0))
+        o.parent = root
+        _link(o)
+        if mat:
+            cu.materials.append(mat)
+        bpy.context.view_layer.update()
+        o.location = (cursor, 0, 0)
+        cursor += max(o.dimensions.x, size * 0.3) + size * 0.08
+        f0 = start_frame + len(letters) * frames_per_letter
+        letters.append(o)
+        if style == "pop":
+            for fr, s in ((0, 0.0), (4, 1.25), (7, 1.0)):
+                o.scale = (s, s, s)
+                o.keyframe_insert("scale", frame=f0 + fr)
+        elif style == "rise":
+            z = o.location.z
+            o.location.z = z - size * 0.8
+            o.scale = (0.01, 0.01, 0.01)
+            o.keyframe_insert("location", frame=f0)
+            o.keyframe_insert("scale", frame=f0)
+            o.location.z = z
+            o.scale = (1, 1, 1)
+            o.keyframe_insert("location", frame=f0 + 8)
+            o.keyframe_insert("scale", frame=f0 + 8)
+        elif style == "drop":
+            z = o.location.z
+            for fr, dz in ((0, size * 3), (6, 0), (8, size * 0.25), (10, 0)):
+                o.location.z = z + dz
+                o.keyframe_insert("location", frame=f0 + fr)
+        else:
+            o.scale = (0, 0, 0)
+            o.keyframe_insert("scale", frame=f0 - 1)
+            o.scale = (1, 1, 1)
+            o.keyframe_insert("scale", frame=f0)
+            _set_interp(o, "CONSTANT")
+    for o in letters:
+        o.location.x -= cursor / 2
+        if style != "typewriter":
+            _set_interp(o, "BEZIER", "EASE_OUT")
+    return {"root": root.name, "letters": len(letters), "ends_at_frame": start_frame + len(letters) * frames_per_letter + 10}
+
+
+# ----------------------------------------------------------------------------- animation
+
+def keyframe(object: str, frame: int, property: str = "location", value: list[float] | float | None = None,
+             index: int = -1) -> dict:
+    """Keyframe an object property at a frame. property is an RNA path (location, rotation_euler, scale, or e.g.
+    'hide_render', 'data.lens'). value optional (rotation_euler is in degrees); if omitted the current value is keyed."""
+    o = _obj(object)
+    if value is not None:
+        if property == "rotation_euler":
+            o.rotation_euler = _deg(value)
+        elif "." in property:
+            owner, attr = property.rsplit(".", 1)
+            setattr(o.path_resolve(owner), attr, value)
+        elif isinstance(value, list):
+            setattr(o, property, value)
+        elif index >= 0:
+            getattr(o, property)[index] = value
+        else:
+            setattr(o, property, value)
+    o.keyframe_insert(data_path=property, frame=frame, index=index)
+    return {"object": object, "property": property, "frame": frame}
+
+
+def set_interpolation(object: str, interpolation: str = "BEZIER", easing: str = "AUTO",
+                      property: str | None = None) -> dict:
+    """Set keyframe interpolation (CONSTANT, LINEAR, BEZIER, SINE, QUAD, CUBIC, BACK, BOUNCE, ELASTIC...) and easing
+    (AUTO, EASE_IN, EASE_OUT, EASE_IN_OUT) for an object's keys, optionally one property path. Works on armatures
+    (all bones)."""
+    n = _set_interp(_obj(object), interpolation, None if easing == "AUTO" else easing, property)
+    return {"keyframes_changed": n}
+
+
+def list_keyframes(object: str) -> list:
+    """List animated channels of an object with their keyframe frames and values."""
+    return [{"path": fc.data_path, "index": fc.array_index,
+             "keys": [[round(k.co[0], 2), round(k.co[1], 4)] for k in fc.keyframe_points]}
+            for fc in _fcurves(_obj(object))]
+
+
+def clear_animation(object: str) -> dict:
+    """Remove all animation from an object."""
+    _obj(object).animation_data_clear()
+    return {"cleared": object}
+
+
+def add_shape_key(object: str, name: str, value: float = 0.0, offsets: list[list[float]] | None = None) -> dict:
+    """Add a shape key (blend shape). offsets: optional per-vertex [dx,dy,dz] list defining the target shape."""
+    o = _obj(object)
+    if o.data.shape_keys is None:
+        o.shape_key_add(name="Basis")
+    sk = o.shape_key_add(name=name)
+    if offsets:
+        for v, off in zip(sk.data, offsets):
+            v.co = Vector(v.co) + Vector(off)
+    sk.value = value
+    return {"shape_key": sk.name}
+
+
+def set_shape_key(object: str, name: str, value: float, frame: int | None = None) -> dict:
+    """Set (and optionally keyframe) a shape key value 0-1."""
+    sk = _obj(object).data.shape_keys.key_blocks[name]
+    sk.value = value
+    if frame is not None:
+        sk.keyframe_insert("value", frame=frame)
+    return {"shape_key": name, "value": value}
+
+
+def add_noise(object: str, property: str = "location", strength: float = 0.05, scale: float = 10.0,
+              index: int = -1) -> dict:
+    """Add procedural noise (handheld shake, wobble) to a channel via an F-curve modifier. Inserts a key first if the
+    property has none."""
+    o = _obj(object)
+    if not any(fc.data_path == property for fc in _fcurves(o)):
+        o.keyframe_insert(property, frame=_scene().frame_start)
+    n = 0
+    for fc in _fcurves(o):
+        if fc.data_path == property and (index < 0 or fc.array_index == index):
+            m = fc.modifiers.new("NOISE")
+            m.strength, m.scale = strength, scale
+            n += 1
+    return {"channels": n}
+
+
+# ----------------------------------------------------------------------------- armature / rigging
+
+def create_armature(name: str, bones: list[dict], location: list[float] | None = None) -> dict:
+    """Create an armature. bones: [{"name","head":[x,y,z],"tail":[x,y,z],"parent":name|null,"connected":bool,
+    "roll_deg":0}]. Parents must be listed before children. Coordinates are armature-local."""
+    arm = bpy.data.armatures.new(name)
+    o = bpy.data.objects.new(name, arm)
+    o.location = _vec3(location)
+    _link(o)
+    _mode(o, "EDIT")
+    eb = arm.edit_bones
+    for b in bones:
+        e = eb.new(b["name"])
+        e.head, e.tail = Vector(b["head"]), Vector(b["tail"])
+        e.roll = math.radians(b.get("roll_deg", 0))
+        if b.get("parent"):
+            e.parent = eb[b["parent"]]
+            e.use_connect = bool(b.get("connected", False))
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return {"armature": o.name, "bones": [b.name for b in arm.bones]}
+
+
+def humanoid_rig(name: str = "Rig", location: list[float] | None = None, height: float = 1.8) -> dict:
+    """Create a standard humanoid armature (root, hips, spine, chest, neck, head, shoulders, arms, hands, legs, feet)
+    in a T-pose, scaled by height. Side bones end in .L/.R (e.g. upper_arm.L, thigh.R)."""
+    s = height / 1.8
+
+    def P(x, y, z):
+        return [x * s, y * s, z * s]
+
+    bones = [
+        {"name": "root", "head": P(0, 0, 0), "tail": P(0, 0, 0.12), "parent": None},
+        {"name": "hips", "head": P(0, 0, 0.95), "tail": P(0, 0, 1.08), "parent": "root"},
+        {"name": "spine", "head": P(0, 0, 1.08), "tail": P(0, 0, 1.28), "parent": "hips", "connected": True},
+        {"name": "chest", "head": P(0, 0, 1.28), "tail": P(0, 0, 1.48), "parent": "spine", "connected": True},
+        {"name": "neck", "head": P(0, 0, 1.48), "tail": P(0, 0, 1.58), "parent": "chest", "connected": True},
+        {"name": "head", "head": P(0, 0, 1.58), "tail": P(0, 0, 1.80), "parent": "neck", "connected": True},
+    ]
+    for sd, k in ((".L", 1), (".R", -1)):
+        bones += [
+            {"name": "shoulder" + sd, "head": P(0.04 * k, 0, 1.46), "tail": P(0.18 * k, 0, 1.46), "parent": "chest"},
+            {"name": "upper_arm" + sd, "head": P(0.18 * k, 0, 1.46), "tail": P(0.46 * k, 0, 1.46),
+             "parent": "shoulder" + sd, "connected": True},
+            {"name": "forearm" + sd, "head": P(0.46 * k, 0, 1.46), "tail": P(0.72 * k, 0, 1.46),
+             "parent": "upper_arm" + sd, "connected": True},
+            {"name": "hand" + sd, "head": P(0.72 * k, 0, 1.46), "tail": P(0.84 * k, 0, 1.46),
+             "parent": "forearm" + sd, "connected": True},
+            {"name": "thigh" + sd, "head": P(0.09 * k, 0, 0.95), "tail": P(0.09 * k, 0, 0.50), "parent": "hips"},
+            {"name": "shin" + sd, "head": P(0.09 * k, 0, 0.50), "tail": P(0.09 * k, 0, 0.08),
+             "parent": "thigh" + sd, "connected": True},
+            {"name": "foot" + sd, "head": P(0.09 * k, 0, 0.08), "tail": P(0.09 * k, -0.18, 0.0),
+             "parent": "shin" + sd, "connected": True},
+        ]
+    return create_armature(name, bones, location)
+
+
+def list_bones(armature: str) -> list:
+    """List bones with parent, head/tail and current pose."""
+    o = _obj(armature)
+    out = []
+    for b in o.data.bones:
+        pb = o.pose.bones[b.name]
+        out.append({"name": b.name, "parent": b.parent.name if b.parent else None,
+                    "head": [round(x, 3) for x in b.head_local], "tail": [round(x, 3) for x in b.tail_local],
+                    "pose_rotation_deg": [round(math.degrees(x), 2) for x in pb.rotation_euler],
+                    "constraints": [c.type for c in pb.constraints]})
+    return out
+
+
+def pose_bone(armature: str, bone: str, rotation_deg: list[float] | None = None, location: list[float] | None = None,
+              scale: list[float] | None = None, frame: int | None = None) -> dict:
+    """Pose a bone (rotation in degrees, XYZ euler, relative to the rest pose). With `frame`, keyframe what you set."""
+    o = _obj(armature)
+    pb = o.pose.bones.get(bone)
+    if pb is None:
+        raise ValueError(f"no bone {bone!r}; see list_bones")
+    pb.rotation_mode = "XYZ"
+    if rotation_deg is not None:
+        pb.rotation_euler = _deg(rotation_deg)
+    if location is not None:
+        pb.location = location
+    if scale is not None:
+        pb.scale = scale
+    if frame is not None:
+        base = f'pose.bones["{bone}"].'
+        for val, p in ((rotation_deg, "rotation_euler"), (location, "location"), (scale, "scale")):
+            if val is not None:
+                o.keyframe_insert(base + p, frame=frame)
+    return {"bone": bone, "rotation_deg": rotation_deg}
+
+
+def keyframe_pose(armature: str, frame: int, bones: list[str] | None = None) -> dict:
+    """Keyframe the current pose of all (or the listed) bones at a frame."""
+    o = _obj(armature)
+    names = bones or [b.name for b in o.pose.bones]
+    for n in names:
+        pb = o.pose.bones[n]
+        if pb.rotation_mode == "QUATERNION":
+            pb.rotation_mode = "XYZ"
+        base = f'pose.bones["{n}"].'
+        o.keyframe_insert(base + "rotation_euler", frame=frame)
+        o.keyframe_insert(base + "location", frame=frame)
+        o.keyframe_insert(base + "scale", frame=frame)
+    return {"keyed_bones": len(names), "frame": frame}
+
+
+def bind_mesh(mesh: str, armature: str, mode: str = "AUTO") -> dict:
+    """Skin a mesh to an armature. mode: AUTO (automatic weights), ENVELOPE, EMPTY (vertex groups only, weights by
+    set_vertex_weight)."""
+    m, a = _obj(mesh), _obj(armature)
+    t = {"AUTO": "ARMATURE_AUTO", "ENVELOPE": "ARMATURE_ENVELOPE", "EMPTY": "ARMATURE_NAME"}[mode.upper()]
+    for x in bpy.context.view_layer.objects:
+        x.select_set(False)
+    m.select_set(True)
+    a.select_set(True)
+    bpy.context.view_layer.objects.active = a
+    bpy.ops.object.parent_set(type=t)
+    return {"mesh": mesh, "armature": armature, "vertex_groups": [g.name for g in m.vertex_groups]}
+
+
+def attach_to_bone(object: str, armature: str, bone: str) -> dict:
+    """Rigidly attach an object to a bone (follows it exactly, no deformation), good for props and robot parts."""
+    o, a = _obj(object), _obj(armature)
+    bpy.context.view_layer.update()
+    mw = o.matrix_world.copy()
+    pb = a.pose.bones[bone]
+    # Blender bone parenting attaches at the bone tail: parent matrix = arm world @ pose matrix @ tail offset.
+    pm = a.matrix_world @ pb.matrix @ Matrix.Translation((0, pb.bone.length, 0))
+    o.parent = a
+    o.parent_type = "BONE"
+    o.parent_bone = bone
+    o.matrix_parent_inverse = Matrix.Identity(4)
+    o.matrix_basis = pm.inverted() @ mw
+    bpy.context.view_layer.update()
+    return _info(o)
+
+
+def set_vertex_weight(mesh: str, group: str, vertices: list[int], weight: float = 1.0) -> dict:
+    """Assign vertices to a vertex group (created if missing) with a weight, for manual skinning."""
+    m = _obj(mesh)
+    g = m.vertex_groups.get(group) or m.vertex_groups.new(name=group)
+    g.add(vertices, weight, "REPLACE")
+    return {"group": group, "vertices": len(vertices)}
+
+
+def add_ik(armature: str, bone: str, chain_length: int = 2, target: str | None = None,
+           pole: str | None = None, pole_angle_deg: float = -90.0) -> dict:
+    """Add an IK constraint to a bone's tip (e.g. hand.L with chain 2 = arm). Creates an empty target at the bone tip
+    if `target` is not given; move that empty (set_transform with frame) to animate the limb."""
+    o = _obj(armature)
+    pb = o.pose.bones[bone]
+    if target is None:
+        tgt = bpy.data.objects.new(f"IK_{bone}", None)
+        tgt.empty_display_type = "SPHERE"
+        tgt.empty_display_size = 0.08
+        tgt.location = o.matrix_world @ pb.tail
+        _link(tgt)
+    else:
+        tgt = _obj(target)
+    c = pb.constraints.new("IK")
+    c.target = tgt
+    c.chain_count = chain_length
+    if pole:
+        c.pole_target = _obj(pole)
+        c.pole_angle = math.radians(pole_angle_deg)
+    return {"constraint": c.name, "target": tgt.name, "chain_length": chain_length}
+
+
+def add_bone_constraint(armature: str, bone: str, type: str, target: str | None = None,
+                        properties: dict | None = None) -> dict:
+    """Add a pose-bone constraint (COPY_ROTATION, COPY_LOCATION, TRACK_TO, DAMPED_TRACK, LIMIT_ROTATION, STRETCH_TO,
+    LIMIT_LOCATION, CHILD_OF...). target: an object name. properties: constraint properties by name."""
+    pb = _obj(armature).pose.bones[bone]
+    c = pb.constraints.new(type.upper())
+    if target:
+        c.target = _obj(target)
+    for k, v in (properties or {}).items():
+        setattr(c, k, v)
+    return {"constraint": c.name}
+
+
+def walk_cycle(armature: str, frames: int = 24, start_frame: int = 1, stride_deg: float = 30.0,
+               arm_swing_deg: float = 20.0, cycles: int = 1) -> dict:
+    """Keyframe a basic looping walk on a humanoid_rig (thigh/shin/upper_arm swing)."""
+    o = _obj(armature)
+    h = frames // 2
+    for c in range(cycles):
+        f0 = start_frame + c * frames
+        for f, ph in ((f0, 1), (f0 + h, -1), (f0 + frames, 1)):
+            pose_bone(armature, "thigh.L", [ph * stride_deg, 0, 0], frame=f)
+            pose_bone(armature, "thigh.R", [-ph * stride_deg, 0, 0], frame=f)
+            pose_bone(armature, "shin.L", [max(0, -ph) * stride_deg, 0, 0], frame=f)
+            pose_bone(armature, "shin.R", [max(0, ph) * stride_deg, 0, 0], frame=f)
+            pose_bone(armature, "upper_arm.L", [0, 0, -ph * arm_swing_deg], frame=f)
+            pose_bone(armature, "upper_arm.R", [0, 0, ph * arm_swing_deg], frame=f)
+    _set_interp(o, "LINEAR")
+    return {"frames": frames * cycles, "end_frame": start_frame + frames * cycles}
+
+
+# ----------------------------------------------------------------------------- cameras
+
+def add_camera(name: str = "Camera", location: list[float] | None = None, rotation_deg: list[float] | None = None,
+               lens: float = 50.0, sensor_width: float = 36.0, look_at: list[float] | None = None,
+               set_active: bool = True, dof_object: str | None = None, fstop: float = 0.0,
+               ortho_scale: float | None = None) -> dict:
+    """Add a camera. lens is focal length in mm. look_at aims it at a point. dof_object + fstop (e.g. 2.8) enable depth
+    of field focused on that object. ortho_scale makes it orthographic. Several cameras can coexist (camera_cut)."""
+    cd = bpy.data.cameras.new(name)
+    cd.lens, cd.sensor_width = lens, sensor_width
+    if ortho_scale:
+        cd.type, cd.ortho_scale = "ORTHO", ortho_scale
+    if dof_object or fstop:
+        cd.dof.use_dof = True
+        cd.dof.aperture_fstop = fstop or 2.8
+        if dof_object:
+            cd.dof.focus_object = _obj(dof_object)
+    o = bpy.data.objects.new(name, cd)
+    o.location = _vec3(location, (0, -8, 2))
+    o.rotation_euler = _deg(_vec3(rotation_deg, (90, 0, 0)))
+    _link(o)
+    if look_at:
+        o.rotation_euler = (Vector(look_at) - o.location).to_track_quat("-Z", "Y").to_euler()
+    if set_active or _scene().camera is None:
+        _scene().camera = o
+    return _info(o)
+
+
+def set_active_camera(name: str) -> dict:
+    """Make a camera the render camera."""
+    o = _obj(name)
+    if o.type != "CAMERA":
+        raise ValueError("not a camera")
+    _scene().camera = o
+    return {"camera": name}
+
+
+def camera_look_at(camera: str, target: str | None = None, point: list[float] | None = None) -> dict:
+    """Make a camera track an object (live Track-To constraint) or aim once at a point."""
+    c = _obj(camera)
+    if target:
+        for k in [k for k in c.constraints if k.type == "TRACK_TO"]:
+            c.constraints.remove(k)
+        k = c.constraints.new("TRACK_TO")
+        k.target = _obj(target)
+        k.track_axis, k.up_axis = "TRACK_NEGATIVE_Z", "UP_Y"
+        return {"camera": camera, "tracking": target}
+    if point is None:
+        raise ValueError("give target or point")
+    c.rotation_euler = (Vector(point) - c.location).to_track_quat("-Z", "Y").to_euler()
+    return _info(c)
+
+
+def camera_move(camera: str, to_location: list[float], start_frame: int, end_frame: int,
+                from_location: list[float] | None = None, easing: str = "EASE_IN_OUT",
+                to_rotation_deg: list[float] | None = None) -> dict:
+    """Dolly / truck / pedestal / push-in: move the camera between two points over a frame range (optionally also
+    rotate it)."""
+    c = _obj(camera)
+    if from_location is not None:
+        c.location = from_location
+    c.keyframe_insert("location", frame=start_frame)
+    if to_rotation_deg is not None:
+        c.keyframe_insert("rotation_euler", frame=start_frame)
+    c.location = to_location
+    c.keyframe_insert("location", frame=end_frame)
+    if to_rotation_deg is not None:
+        c.rotation_euler = _deg(to_rotation_deg)
+        c.keyframe_insert("rotation_euler", frame=end_frame)
+    _set_interp(c, "BEZIER", easing)
+    return {"camera": camera, "frames": [start_frame, end_frame]}
+
+
+def camera_zoom(camera: str, to_lens: float, start_frame: int, end_frame: int, from_lens: float | None = None,
+                easing: str = "EASE_IN_OUT") -> dict:
+    """Animate focal length (zoom in/out) between two frames."""
+    c = _obj(camera)
+    if from_lens is not None:
+        c.data.lens = from_lens
+    start = c.data.lens
+    c.data.keyframe_insert("lens", frame=start_frame)
+    c.data.lens = to_lens
+    c.data.keyframe_insert("lens", frame=end_frame)
+    _set_interp(c.data, "BEZIER", easing)
+    return {"camera": camera, "lens": [start, to_lens]}
+
+
+def camera_orbit(camera: str, center: list[float], radius: float, height: float, start_frame: int, end_frame: int,
+                 start_angle_deg: float = 0.0, end_angle_deg: float = 360.0, easing: str = "LINEAR",
+                 look_at_height: float = 0.0) -> dict:
+    """Orbit the camera around a centre point (turntable shot): `radius` away, `height` above the centre, always
+    looking at the centre (raised by look_at_height). Angle 0 = +X side, 90 = +Y, 270 = -Y (front for default text)."""
+    cam = _obj(camera)
+    pivot = bpy.data.objects.new(f"{camera}_pivot", None)
+    pivot.location = Vector(center)
+    _link(pivot)
+    tgt = bpy.data.objects.new(f"{camera}_target", None)
+    tgt.parent = pivot
+    tgt.location = (0, 0, look_at_height)
+    _link(tgt)
+    cam.parent = pivot
+    cam.matrix_parent_inverse.identity()
+    cam.location = (radius, 0, height)
+    for k in [k for k in cam.constraints if k.type == "TRACK_TO"]:
+        cam.constraints.remove(k)
+    k = cam.constraints.new("TRACK_TO")
+    k.target = tgt
+    k.track_axis, k.up_axis = "TRACK_NEGATIVE_Z", "UP_Y"
+    pivot.rotation_euler = (0, 0, math.radians(start_angle_deg))
+    pivot.keyframe_insert("rotation_euler", frame=start_frame, index=2)
+    pivot.rotation_euler = (0, 0, math.radians(end_angle_deg))
+    pivot.keyframe_insert("rotation_euler", frame=end_frame, index=2)
+    _set_interp(pivot, "LINEAR" if easing == "LINEAR" else "BEZIER", None if easing == "LINEAR" else easing)
+    return {"camera": camera, "pivot": pivot.name, "frames": [start_frame, end_frame]}
+
+
+def camera_follow_path(camera: str, points: list[list[float]], start_frame: int, end_frame: int,
+                       look_at_object: str | None = None, easing: str = "EASE_IN_OUT") -> dict:
+    """Fly the camera along a smooth path through the points (tracking/crane shot), optionally looking at an object."""
+    cam = _obj(camera)
+    pname = f"{camera}_path"
+    add_curve(pname, points, "BEZIER")
+    path = _obj(pname)
+    path.data.use_path = True
+    cam.location = (0, 0, 0)
+    for k in [k for k in cam.constraints if k.type == "FOLLOW_PATH"]:
+        cam.constraints.remove(k)
+    k = cam.constraints.new("FOLLOW_PATH")
+    k.target = path
+    k.use_fixed_location = True
+    k.offset_factor = 0.0
+    k.keyframe_insert("offset_factor", frame=start_frame)
+    k.offset_factor = 1.0
+    k.keyframe_insert("offset_factor", frame=end_frame)
+    _set_interp(cam, "BEZIER", easing)
+    if look_at_object:
+        camera_look_at(camera, target=look_at_object)
+    return {"camera": camera, "path": pname, "frames": [start_frame, end_frame]}
+
+
+def camera_cut(camera: str, frame: int) -> dict:
+    """Switch to this camera at a frame (timeline marker bound to the camera), for multi-camera edits."""
+    c = _obj(camera)
+    sc = _scene()
+    m = sc.timeline_markers.new(f"cut_{camera}_{frame}", frame=frame)
+    m.camera = c
+    if sc.camera is None:
+        sc.camera = c
+    return {"marker": m.name, "frame": frame}
+
+
+def camera_shake(camera: str, strength: float = 0.03, speed: float = 8.0) -> dict:
+    """Handheld shake: noise on camera location and rotation."""
+    add_noise(camera, "location", strength, 100.0 / max(speed, 0.1))
+    add_noise(camera, "rotation_euler", strength * 0.2, 100.0 / max(speed, 0.1))
+    return {"camera": camera, "strength": strength}
+
+
+# ----------------------------------------------------------------------------- render
+
+def _set_engine(engine):
+    """Set the render engine by trying the ids each Blender version uses (the enum list is dynamic)."""
+    want = {"EEVEE": ["BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"], "CYCLES": ["CYCLES"],
+            "WORKBENCH": ["BLENDER_WORKBENCH"]}.get(engine.upper())
+    if not want:
+        raise ValueError("engine must be EEVEE, CYCLES or WORKBENCH")
+    for w in want:
+        try:
+            _scene().render.engine = w
+            return w
+        except TypeError:
+            continue
+    raise ValueError(f"{engine} is not available in this Blender build")
+
+
+def render_settings(engine: str = "CYCLES", samples: int = 32, denoise: bool = True, transparent: bool = False,
+                    motion_blur: bool = False) -> dict:
+    """Configure rendering. engine: EEVEE (fast, needs a GPU/OpenGL), CYCLES (CPU path tracer, works headless
+    anywhere), WORKBENCH (instant flat previews). samples = quality."""
+    sc = _scene()
+    _set_engine(engine)
+    sc.render.film_transparent = transparent
+    sc.render.use_motion_blur = motion_blur
+    if engine.upper() == "CYCLES":
+        sc.cycles.samples = samples
+        sc.cycles.device = "CPU"
+        sc.cycles.use_denoising = denoise
+    elif engine.upper() == "EEVEE":
+        try:
+            sc.eevee.taa_render_samples = samples
+        except AttributeError:
+            pass
+    return {"engine": sc.render.engine, "samples": samples}
+
+
+def render_frame(path: str, frame: int | None = None, engine: str | None = None, samples: int | None = None) -> dict:
+    """Render one still image (png, or jpg by extension)."""
+    sc = _scene()
+    if engine:
+        render_settings(engine, samples or 16)
+    elif samples and sc.render.engine == "CYCLES":
+        sc.cycles.samples = samples
+    if sc.camera is None:
+        raise ValueError("no camera: add_camera first")
+    if frame is not None:
+        sc.frame_set(frame)
+    path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    ext = os.path.splitext(path)[1].lower()
+    ims = sc.render.image_settings
+    ims.media_type = "IMAGE"
+    ims.file_format = "JPEG" if ext in (".jpg", ".jpeg") else "PNG"
+    sc.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+    return {"rendered": path}
+
+
+def render_animation(path: str, frame_start: int | None = None, frame_end: int | None = None,
+                     engine: str | None = None, samples: int | None = None, quality: str = "MEDIUM") -> dict:
+    """Render the frame range to an H.264 .mp4 (quality: LOWEST, LOW, MEDIUM, HIGH, PERC_LOSSLESS). Cycles can take
+    a long time; use WORKBENCH or low samples for previews."""
+    sc = _scene()
+    if engine:
+        render_settings(engine, samples or 16)
+    elif samples and sc.render.engine == "CYCLES":
+        sc.cycles.samples = samples
+    if sc.camera is None and not sc.timeline_markers:
+        raise ValueError("no camera: add_camera first")
+    if frame_start is not None:
+        sc.frame_start = frame_start
+    if frame_end is not None:
+        sc.frame_end = frame_end
+    path = os.path.abspath(path)
+    base = os.path.splitext(path)[0]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    r = sc.render
+    r.image_settings.media_type = "VIDEO"
+    r.image_settings.file_format = "FFMPEG"
+    r.ffmpeg.format = "MPEG4"
+    r.ffmpeg.codec = "H264"
+    r.ffmpeg.constant_rate_factor = quality
+    r.ffmpeg.audio_codec = "NONE"
+    r.use_file_extension = True
+    r.filepath = base
+    for stale in glob.glob(base + "*.mp4"):
+        os.remove(stale)
+    bpy.ops.render.render(animation=True)
+    found = sorted(glob.glob(base + "*.mp4"))
+    if not found:
+        raise RuntimeError("render produced no mp4")
+    if found[0] != path:
+        shutil.move(found[0], path)
+    return {"rendered": path, "frames": sc.frame_end - sc.frame_start + 1, "fps": r.fps}
+
+
+# ----------------------------------------------------------------------------- introspection and escape hatch
+
+def bpy_describe(path: str) -> dict:
+    """Describe a Blender API object by dotted path, e.g. 'bpy.types.Camera', 'bpy.types.SubsurfModifier',
+    'bpy.ops.mesh' (lists operators). Returns properties with types and docs, to reach any option."""
+    parts = path.split(".")
+    if parts[0] != "bpy":
+        raise ValueError("path must start with bpy")
+    obj = bpy
+    for p in parts[1:]:
+        obj = getattr(obj, p)
+    if hasattr(obj, "bl_rna"):
+        return {"path": path, "doc": obj.bl_rna.description,
+                "properties": {p.identifier: {"type": p.type, "doc": p.description,
+                                              **({"enum": [e.identifier for e in p.enum_items]}
+                                                 if p.type == "ENUM" else {})}
+                               for p in obj.bl_rna.properties if p.identifier != "rna_type"}}
+    if parts[1:2] == ["ops"]:
+        return {"path": path, "operators": sorted(n for n in dir(obj) if not n.startswith("_"))}
+    return {"path": path, "members": sorted(n for n in dir(obj) if not n.startswith("_"))[:300]}
+
+
+def bpy_search(query: str, limit: int = 40) -> list:
+    """Search Blender data types and operators by name (e.g. 'bevel', 'armature', 'particle')."""
+    q = query.lower()
+    hits = [f"bpy.types.{n}" for n in dir(bpy.types) if q in n.lower()]
+    for cat in dir(bpy.ops):
+        if cat.startswith("_"):
+            continue
+        for op in dir(getattr(bpy.ops, cat)):
+            if q in op.lower():
+                hits.append(f"bpy.ops.{cat}.{op}")
+    return hits[:limit]
+
+
+def exec_python(code: str) -> dict:
+    """Run arbitrary Python inside Blender (bpy, math, Vector, Euler available). Assign to `result` to return a value.
+    The escape hatch for anything the other tools do not cover. Runs with the full authority of the Blender process."""
+    import json
+    ns = {"bpy": bpy, "math": math, "Vector": Vector, "Euler": Euler, "result": None}
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        exec(compile(code, "<exec_python>", "exec"), ns)
+    res = ns["result"]
+    try:
+        json.dumps(res)
+    except TypeError:
+        res = repr(res)
+    return {"stdout": buf.getvalue()[-4000:], "result": res}
+
+
+def blender_version() -> dict:
+    """Blender version and available render engines."""
+    engines = []
+    cur = _scene().render.engine
+    for e in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "CYCLES", "BLENDER_WORKBENCH"):
+        try:
+            _scene().render.engine = e
+            engines.append(e)
+        except TypeError:
+            pass
+    _scene().render.engine = cur
+    return {"version": bpy.app.version_string, "engines": engines,
+            "note": "EEVEE needs a GPU/OpenGL; headless servers should use CYCLES or WORKBENCH"}
