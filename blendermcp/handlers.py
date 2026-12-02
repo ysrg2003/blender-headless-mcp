@@ -1437,7 +1437,7 @@ def _set_engine(engine):
 
 
 def render_settings(engine: str = "CYCLES", samples: int = 32, denoise: bool = True, transparent: bool = False,
-                    motion_blur: bool = False) -> dict:
+                    motion_blur: bool = False, max_bounces: int = 0) -> dict:
     """Configure rendering. engine: EEVEE (fast, needs a GPU/OpenGL), CYCLES (CPU path tracer, works headless
     anywhere), WORKBENCH (instant flat previews). samples = quality."""
     sc = _scene()
@@ -1448,6 +1448,8 @@ def render_settings(engine: str = "CYCLES", samples: int = 32, denoise: bool = T
         sc.cycles.samples = samples
         sc.cycles.device = "CPU"
         sc.cycles.use_denoising = denoise
+        if max_bounces:
+            sc.cycles.max_bounces = max_bounces
     elif engine.upper() == "EEVEE":
         try:
             sc.eevee.taa_render_samples = samples
@@ -1978,8 +1980,17 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
             d.scale = (s, s, s)
             made.append(d.name)
         return made
-    foliage = _tex_material(f"{name}_Foliage", None, leaf_color or [0.045, 0.085, 0.04],
+    foliage = _tex_material(f"{name}_Foliage", None, leaf_color or [0.02, 0.045, 0.018],
                             roughness=1.0, noise_wave=0.6)
+    if leaf_color is None:  # distant canopy mass: per-blob value/hue variation, not one flat green
+        nt = foliage.node_tree
+        bsdf = nt.nodes.get("Principled BSDF")
+        oi = nt.nodes.new("ShaderNodeObjectInfo")
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].color = (0.010, 0.028, 0.010, 1.0)
+        ramp.color_ramp.elements[1].color = (0.040, 0.070, 0.026, 1.0)
+        nt.links.new(oi.outputs["Random"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
     for i, a in enumerate(anchors[:40]):  # enough small blobs to merge into one crown mass at range
         r = rnd.uniform(0.5, 0.85) * spread
         bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=1.0,
@@ -2209,7 +2220,10 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
             continue
         spots.append((x, y))
     if engine in ("auto", "mtree"):
-        res = _mtree_template(seed)
+        # ONE shared trunk template for every scatter (cache key seed 0): per-scatter bakes are what
+        # blew past the 2-minute shell cap (each bake is a subprocess, OOM-flaky). Variety comes from
+        # per-instance canopy seeds + rotation/scale jitter, which is what the eye reads at range.
+        res = _mtree_template(0)
         tpl, leaf_tpl = res if res else (None, None)
         if tpl is not None:
             _retexture_mtree(tpl, f"{name}_Tpl", bark_image)
@@ -2270,10 +2284,10 @@ def scatter_reeds(name: str = "Reeds", shore: str = "both", count: int = 24, see
     sx = p.get("size_x", 70.0)
     seed0 = p["seed"]
 
-    def y_cross(x, which):
+    def a_cross(which):
+        """Shoreline coordinate along the terrain's shore axis (orientation-aware)."""
         if which == "near":
-            eff = shore_y + 1.4 * math.sin(x * 0.21 + seed0 * 2.0) + 0.6 * math.sin(x * 0.53 + seed0)
-            return eff + 7.0 * (land_h - water_z) / (land_h - bed)
+            return shore_y + 7.0 * (land_h - water_z) / (land_h - bed)
         u = min(1.0, max(0.0, (water_z - bed) / (flh - bed)))
         lo, hi = 0.0, 1.0
         for _ in range(24):
@@ -2282,16 +2296,21 @@ def scatter_reeds(name: str = "Reeds", shore: str = "both", count: int = 24, see
                 lo = mid
             else:
                 hi = mid
-        eff = far + (1.1 * math.sin(x * 0.19 + seed0 * 3.0) if far > shore_y else 0.0)
-        return eff + 6.0 * (lo + hi) / 2
+        return far + 6.0 * (lo + hi) / 2
 
     shores = [s for s in ("near", "far")
               if (shore == "both" or shore == s) and (s == "near" or far > shore_y)]
+    orient = p.get("orientation", "y")
     made = []
     for i in range(count):
         which = shores[i % len(shores)]
-        x = rnd.uniform(-sx * 0.45, sx * 0.45)
-        y = y_cross(x, which) + rnd.uniform(-0.3, 0.3)
+        a = a_cross(which) + rnd.uniform(-0.3, 0.3)
+        if orient == "x":  # shore runs along Y; the crossing coordinate is x
+            c = rnd.uniform(p.get("y_min", -25.0) * 0.9, p.get("y_max", 45.0) * 0.9)
+            x, y = a, c
+        else:
+            x = rnd.uniform(-sx * 0.45, sx * 0.45)
+            y = a
         for j in range(rnd.randint(3, 6)):
             h = rnd.uniform(hmin, hmax)
             c = add_primitive("cone", f"{name}_{i:02d}_{j}",
@@ -2306,18 +2325,52 @@ def scatter_reeds(name: str = "Reeds", shore: str = "both", count: int = 24, see
     return {"reeds": made, "count": len(made)}
 
 
+def scatter_flowers(name: str = "Flowers", region: list[float] | None = None, count: int = 60,
+                    seed: int = 7, color: list[float] | None = None, height: list | None = None) -> dict:
+    """Wildflower scatter for meadows: small pale umbel heads on thin dark stems, placed on the terrain
+    surface (uses build_terrain's stored params). The foreground detail that sells a summer meadow -
+    in the reference photo these are the white Queen-Anne's-lace dots through the grass.
+    region: [xmin, ymin, xmax, ymax]; height: [min, max] metres."""
+    import random
+    rnd = random.Random(seed)
+    xmin, ymin, xmax, ymax = region or [-8, -12, 8, 4]
+    hmin, hmax = height or [0.25, 0.55]
+    head_mat = _tex_material(f"{name}_Head", None, color or [0.92, 0.92, 0.86], roughness=0.6)
+    stem_mat = _tex_material(f"{name}_Stem", None, [0.14, 0.26, 0.07], roughness=0.9)
+    made = []
+    for i in range(count):
+        x, y = rnd.uniform(xmin, xmax), rnd.uniform(ymin, ymax)
+        z = _ground_z(x, y)
+        h = rnd.uniform(hmin, hmax)
+        st = add_primitive("cone", f"{name}_{i:02d}_Stem", [x, y, z + h / 2],
+                           scale=[0.008, 0.008, h / 2], size=1.0)
+        so = _obj(st["object"] if "object" in st else st["name"])
+        so.data.materials.append(stem_mat)
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.035,
+                                              location=(x, y, z + h))
+        hd = bpy.context.active_object
+        hd.name = f"{name}_{i:02d}_Head"
+        hd.scale = (1.0, 1.0, 0.55)  # flattened umbel, not a ball
+        hd.data.materials.append(head_mat)
+        made += [so.name, hd.name]
+    return {"flowers": made, "count": count}
+
+
 def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -25.0, y_max: float = 45.0,
                   shore_y: float = 8.0, land_height: float = 0.5, bed_depth: float = -0.8,
                   far_shore_y: float = 0.0, far_land_height: float = 0.0, subdiv: int = 48, seed: int = 3,
                   image_path: str = "", color: list[float] | None = None, tex_scale: float = 6.0,
-                  mute: float = 0.0) -> dict:
+                  mute: float = 0.0, orientation: str = "y", tint: list[float] | None = None) -> dict:
     """Landmass mesh for a lakeside scene: flat land at land_height metres, a gentle 7m slope down to the
     water at shore_y, and a lake bed dipping to bed_depth past it, plus mild undulation. With
     far_shore_y > shore_y the land rises back out of the water there (the far bank of a lake; leave 0
     for open coastline). Built from a
     subdivided grid so it UVs cleanly; image_path is a tiling ground texture (Poly Haven CC0 diffuse),
     color a flat fallback. (A.N.T. Landscape was evaluated for this: it installs and enables headless on
-    5.3 but its operator creates no geometry without a UI context, so the terrain is procedural.)"""
+    5.3 but its operator creates no geometry without a UI context, so the terrain is procedural.)
+    orientation: "y" (default) puts the water past shore_y in +Y; "x" mirrors the whole model so the
+    lake lies past shore_y in +X - a lake BESIDE the subject, not behind it. shore_y keeps its name
+    but is the shore coordinate along the chosen axis."""
     span_y = y_max - y_min
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=subdiv + 1, y_subdivisions=subdiv + 1, size=1.0)
     o = bpy.context.active_object
@@ -2325,26 +2378,28 @@ def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -2
     for v in o.data.vertices:
         wx = v.co.x * size_x
         wy = y_min + (v.co.y + 0.5) * span_y
-        if wy <= shore_y:
-            z = land_height + 0.12 * math.sin(wx * 0.35 + seed) * math.sin(wy * 0.3 + seed)
-        elif far_shore_y > shore_y and wy > far_shore_y:
+        a, c = (wx, wy) if orientation == "x" else (wy, wx)  # along-shore axis, cross-shore axis
+        if a <= shore_y:
+            z = land_height + 0.12 * math.sin(c * 0.35 + seed) * math.sin(a * 0.3 + seed)
+        elif far_shore_y > shore_y and a > far_shore_y:
             flh = far_land_height or land_height
-            t = min(1.0, (wy - far_shore_y) / 6.0)
+            t = min(1.0, (a - far_shore_y) / 6.0)
             t = t * t * (3.0 - 2.0 * t)  # smoothstep: a natural shoreline slope, not a wedge ramp
-            z = bed_depth + (flh - bed_depth) * t + 0.1 * math.sin(wx * 0.5 + seed) * t
+            z = bed_depth + (flh - bed_depth) * t + 0.1 * math.sin(c * 0.5 + seed) * t
         else:
-            z = max(bed_depth, land_height - (wy - shore_y) * (land_height - bed_depth) / 7.0)
+            z = max(bed_depth, land_height - (a - shore_y) * (land_height - bed_depth) / 7.0)
         v.co.z = z
     o.scale = (size_x, span_y, 1.0)
     o.location = (0.0, (y_min + y_max) / 2.0, 0.0)
     for p in o.data.polygons:
         p.use_smooth = True
     mat = _tex_material(f"{name}_Mat", image_path or None, color or [0.16, 0.24, 0.09],
-                        roughness=0.95, tex_scale=tex_scale, mute=mute)
+                        roughness=0.95, tex_scale=tex_scale, mute=mute, tint=tint)
     o.data.materials.append(mat)
     _scene()["terrain_params"] = {"shore_y": shore_y, "land_height": land_height,
                                   "bed_depth": bed_depth, "far_shore_y": far_shore_y, "seed": seed,
-                                  "far_land_height": far_land_height}
+                                  "far_land_height": far_land_height, "orientation": orientation,
+                                  "size_x": size_x, "y_min": y_min, "y_max": y_max}
     return _info(o)
 
 
@@ -2355,14 +2410,15 @@ def _ground_z(x: float, y: float) -> float:
     if not p:
         return 0.0
     shore_y, land_h, bed, far = p["shore_y"], p["land_height"], p["bed_depth"], p["far_shore_y"]
-    if y <= shore_y:
-        return land_h + 0.12 * math.sin(x * 0.35 + p["seed"]) * math.sin(y * 0.3 + p["seed"])
-    if far > shore_y and y > far:
+    a, c = (x, y) if p.get("orientation") == "x" else (y, x)
+    if a <= shore_y:
+        return land_h + 0.12 * math.sin(c * 0.35 + p["seed"]) * math.sin(a * 0.3 + p["seed"])
+    if far > shore_y and a > far:
         flh = p.get("far_land_height") or land_h
-        t = min(1.0, (y - far) / 6.0)
+        t = min(1.0, (a - far) / 6.0)
         t = t * t * (3.0 - 2.0 * t)
-        return bed + (flh - bed) * t + 0.1 * math.sin(x * 0.5 + p["seed"]) * t
-    return max(bed, land_h - (y - shore_y) * (land_h - bed) / 7.0)
+        return bed + (flh - bed) * t + 0.1 * math.sin(c * 0.5 + p["seed"]) * t
+    return max(bed, land_h - (a - shore_y) * (land_h - bed) / 7.0)
 
 
 def build_path(name: str = "Path", points: list | None = None, width: float = 1.3, z: float = 0.53,
@@ -2492,7 +2548,7 @@ def build_cottage(name: str = "Cottage", location: list[float] | None = None, ro
     stone = _tex_material(f"{name}_Stone", stone_image or None, [0.55, 0.52, 0.47],
                           roughness=0.9, tex_scale=0.6, bump=0.3 if stone_image else 0.0, coord="Object")
     roof_mat = _tex_material(f"{name}_Roof", roof_image or None, roof_color or [0.30, 0.13, 0.10],
-                             roughness=0.7, tex_scale=1.2)
+                             roughness=0.7, tex_scale=1.2, mute=0.25)  # raw tile textures shout orange
     wood = _tex_material(f"{name}_Wood", None, [0.25, 0.15, 0.08], roughness=0.8)
     trim = _tex_material(f"{name}_Trim", None, [0.85, 0.83, 0.78], roughness=0.7)
     glass = _tex_material(f"{name}_Glass", None, [0.13, 0.17, 0.22], roughness=0.08)
