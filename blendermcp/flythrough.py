@@ -91,7 +91,7 @@ def _pull_back(moves: list[dict], frame: int, cam_start: list[float], factor: fl
             f"rot {['%.1f' % v for v in er]} -> {['%.1f' % v for v in new_r]}")
 
 
-def _apply_moves(bridge, camera: str, moves: list[dict]) -> None:
+def _apply_moves(bridge, camera: str, moves: list[dict], fps: int = 24) -> None:
     for m in moves:
         args = {"camera": camera, "to_location": m["to_location"],
                 "start_frame": m["start_frame"], "end_frame": m["end_frame"],
@@ -99,7 +99,40 @@ def _apply_moves(bridge, camera: str, moves: list[dict]) -> None:
         for opt in ("from_location", "to_rotation_deg", "from_rotation_deg"):
             if opt in m:
                 args[opt] = m[opt]
-        bridge.call("camera_move", args)
+        if "walk" in m:  # first-person walking leg: forward translation + head bob
+            bridge.call("camera_walk", {**args, "fps": fps, **(m["walk"] or {})})
+        else:
+            bridge.call("camera_move", args)
+
+
+def _exact_check(bridge, camera: str, frames: list[int], half_w: float, half_h: float,
+                 margin: float) -> dict:
+    return bridge.call("photo_path_check", {"camera": camera, "frames": [int(f) for f in frames],
+                                            "photo_half_size": [half_w, half_h], "margin": margin})
+
+
+def _fix_endpoint_exact(bridge, camera: str, moves: list[dict], frame: int, cam_start: list[float],
+                        half_w: float, half_h: float, margin: float, fps: int) -> str:
+    """Fix an endpoint the EXACT check flagged: scale the covering move's end pose up (panning past the
+    fold often preserves the shot) then down, keeping the first variant the exact check passes."""
+    idx = None
+    for i, m in enumerate(moves):
+        if m["start_frame"] <= frame <= m["end_frame"]:
+            idx = i
+    if idx is None:
+        return f"frame {frame}: no move covers it"
+    m = moves[idx]
+    sp, sr = _start_pose_of(moves, idx, cam_start)
+    ep0, er0 = list(m["to_location"]), list(m.get("to_rotation_deg", [0, 0, 0]))
+    for s in (1.15, 1.3, 1.5, 1.75, 2.0, 0.85, 0.7, 0.55, 0.4, 0.25):
+        m["to_location"] = [sp[k] + (ep0[k] - sp[k]) * s for k in range(3)]
+        if "to_rotation_deg" in m:
+            m["to_rotation_deg"] = [sr[k] + (er0[k] - sr[k]) * s for k in range(3)]
+        _apply_moves(bridge, camera, [m], fps=fps)
+        if _exact_check(bridge, camera, [frame], half_w, half_h, margin)[str(frame)]["safe"]:
+            return (f"frame {frame}: move {idx} end scaled x{s} to "
+                    f"{['%.2f' % v for v in m['to_location']]} rot {m.get('to_rotation_deg')} (exact check)")
+    return f"frame {frame}: still unsafe after scaling attempts"
 
 
 def _probe(bridge, frames: list[int], tmpdir: str, probe_scale: float = 0.5) -> dict[int, str]:
@@ -150,9 +183,29 @@ def photo_flythrough(bridge, image_path: str, moves: list[dict], depth_path: str
     report["envelope"] = env
     moves, notes = clamp_moves_to_envelope(moves, env)
     report["clamps"] = notes
-    _apply_moves(bridge, camera, moves)
+    _apply_moves(bridge, camera, moves, fps=fps)
     if shake:
         bridge.call("camera_shake", {"camera": camera, **shake})
+
+    # ---- layer 1.5: EXACT path check (Blender's own projection, no frustum approximation) ------------
+    # sample densely: a fold can sweep through the frame BETWEEN a move's midpoint and end while
+    # turning, so endpoints alone are not enough (each sample is just a projection - cheap)
+    check_frames = {frame_start}
+    for m in moves:
+        step = max(1, (m["end_frame"] - m["start_frame"]) // 8)
+        check_frames.update(range(m["start_frame"], m["end_frame"] + 1, step))
+        check_frames.add(m["end_frame"])
+    endpoint_frames = sorted(check_frames)
+    report["exact_check"] = []
+    for _ in range(3):
+        res = _exact_check(bridge, camera, endpoint_frames, half_w, half_h, margin)
+        bad = [int(f) for f, r in res.items() if not r["safe"]]
+        report["exact_check"].append(res)
+        if not bad:
+            break
+        for f in bad:
+            note = _fix_endpoint_exact(bridge, camera, moves, f, cam_start, half_w, half_h, margin, fps)
+            report["exact_check"].append({"fix": note})
 
     # ---- layer 2: self-check -------------------------------------------------
     frames = probe_frames or probe_frames_for(moves, frame_start, frame_end)

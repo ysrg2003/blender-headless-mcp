@@ -1,18 +1,24 @@
-"""Demo 3: photo-to-2.5D fly-through on the user's cottage photo.
+"""Demo 3: photo-to-2.5D WALKING fly-through on the user's cottage photo.
 
-Depth is estimated once (host, Depth Anything V2 small on CPU), then Blender builds a displaced,
-photo-textured mesh and a tracked camera dollies in with a gentle pan for ~10s of parallax.
+The whole video is one photo_flythrough call: depth -> displaced photo scene -> camera path CLAMPED into
+the safe envelope (prevention) -> exact fold/hole path check with automatic pose fixing -> probe-render QA
+-> mp4 render + spot-check. The camera path below is what an agent would write from the sentence "the
+camera slowly walks to the house, and when it arrives in front of the house it turns around and films the
+scene the house faces, with professional camera effects" - a first-person camera_walk approach with head
+bob, then a smooth turn to the lake. If any pose is unsafe, the tool fixes it and says so in the report.
 
 Run:  BLENDER_BIN=/path/to/blender DEPTH_MODEL=/downloads/models/depth-anything-v2-small.onnx \
           python3 examples/demo_photo.py [start_frame end_frame out.mp4]
-With no arguments it renders the whole 240-frame clip to examples/out/cottage_flythrough.mp4.
+With no arguments it renders the whole 240-frame clip to examples/out/cottage_flythrough_v3.mp4.
 """
+import json
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from blendermcp.bridge import Bridge
+from blendermcp.flythrough import photo_flythrough
 
 HERE = os.path.dirname(__file__)
 OUT = os.path.join(HERE, "out")
@@ -22,34 +28,27 @@ DEPTH = os.path.join(OUT, "cottage_depth.png")
 FPS = 24
 END = 240
 
-if not os.path.exists(DEPTH):
-    from blendermcp.depth import estimate_depth
-    print(estimate_depth(PHOTO, DEPTH))
-
 start, end = int(sys.argv[1]) if len(sys.argv) > 1 else 1, int(sys.argv[2]) if len(sys.argv) > 2 else END
-mp4 = sys.argv[3] if len(sys.argv) > 3 else os.path.join(OUT, "cottage_flythrough.mp4")
+mp4 = sys.argv[3] if len(sys.argv) > 3 else os.path.join(OUT, "cottage_flythrough_v3.mp4")
+
+MOVES = [
+    # walk from the original framing to close in front of the cottage, gentle head bob
+    {"to_location": [-0.12, 0.05, 1.05], "to_rotation_deg": [0, 3, 0],
+     "from_location": [0, 0.05, 2.778], "start_frame": 1, "end_frame": 120,
+     "easing": "EASE_IN_OUT", "walk": {"bob_height": 0.015, "step_rate": 1.6}},
+    # turn and settle on the lake the cottage faces (the envelope clamps the pan to the safe maximum: one still cannot turn past the fold without showing mirrored content)
+    {"to_location": [0.20, 0.03, 1.10], "to_rotation_deg": [3, -16, 0],
+     "start_frame": 120, "end_frame": END, "easing": "EASE_IN_OUT"},
+]
 
 b = Bridge()
 try:
-    b.call("new_scene", {"preset": "9:16", "fps": FPS, "frame_end": END, "clear_color": [0, 0, 0]})
-    b.call("render_settings", {"engine": "CYCLES", "samples": 2})
-    info = b.call("photo_to_scene", {"image_path": PHOTO, "depth_path": DEPTH, "depth_scale": 0.5,
-                                     "margin": 2.2, "grid": 240})
-    b.call("set_scene", {"width": 540, "height": 960})  # photo_to_scene sets a low res; override to delivery res
-    print(info)
-    d = info["camera_distance"]
-    cam = info["camera"]
-
-    # v2 (user direction): slow approach to the cottage (frames 1-110), then a smooth turn toward the view the
-    # cottage faces - the lake, trees and mountains - settling on the wide scene. Keyframed rotation, not a
-    # track-to constraint (it rolls 90 degrees when the camera looks straight down -Z at the photo plane).
-    b.call("camera_move", {"camera": cam, "from_location": [0, 0.05, d], "to_location": [-0.14, 0.03, 2.10],
-                           "to_rotation_deg": [0, 4, 0], "start_frame": 1, "end_frame": 110,
-                           "easing": "EASE_IN_OUT"})
-    b.call("camera_move", {"camera": cam, "to_location": [0.26, -0.02, 1.95], "to_rotation_deg": [4, -17, 0],
-                           "start_frame": 110, "end_frame": END, "easing": "EASE_IN_OUT"})
-    b.call("camera_shake", {"camera": cam, "strength": 0.012, "speed": 3})
-    print(b.call("render_animation", {"path": mp4, "frame_start": start, "frame_end": end}))
-    print("demo photo done")
+    rep = photo_flythrough(b, PHOTO, MOVES, depth_path=DEPTH, out=mp4, frame_start=start, frame_end=end,
+                           width=540, height=960, fps=FPS, samples=2, depth_scale=0.6, margin=2.2,
+                           grid=240, shake={"strength": 0.008, "speed": 3})
+    fixes = [r["fix"] for r in rep["exact_check"] if isinstance(r, dict) and r.get("fix")]
+    print(json.dumps({"clean": rep["clean"], "video": rep["video"], "clamps": rep["clamps"],
+                      "fixes": fixes,
+                      "unresolved": rep["unresolved"], "spot": rep["mp4_spot_check"]}, indent=1))
 finally:
     b.close()

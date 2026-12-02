@@ -1309,6 +1309,114 @@ def camera_shake(camera: str, strength: float = 0.03, speed: float = 8.0) -> dic
     return {"camera": camera, "strength": strength}
 
 
+def camera_walk(camera: str, to_location: list[float], start_frame: int, end_frame: int,
+                from_location: list[float] | None = None, to_rotation_deg: list[float] | None = None,
+                bob_height: float = 0.015, step_rate: float = 1.6, fps: int = 24,
+                easing: str = "EASE_IN_OUT") -> dict:
+    """First-person WALKING move, not a dolly: translates the camera forward (eye height) over a frame range
+    and adds a subtle vertical head bob keyed at step frequency, so foreground passes by at the frame edges
+    and the move reads as walking through the scene rather than zooming into it. Use instead of camera_move
+    for the approach leg of a photo_to_scene fly-through.
+
+    to_location/from_location: [x, y, z] metres (world). to_rotation_deg: optional [tilt, pan, roll] degrees
+    at the end. bob_height: metres of vertical bob per half-step (0 = off; 0.01-0.02 subtle). step_rate:
+    steps per second (1.4-1.8 relaxed walk). fps: scene fps, used to place the bob keys. easing: EASE_IN_OUT
+    reads as accelerate/decelerate; LINEAR = constant walking speed.
+    Example - walk 1.7m forward over 5s at 24fps with a gentle bob:
+    camera_walk(camera="Cam", from_location=[0, 0.05, 2.78], to_location=[-0.1, 0.05, 1.1],
+                start_frame=1, end_frame=120, bob_height=0.015, step_rate=1.6)"""
+    c = _obj(camera)
+    base = list(from_location) if from_location is not None else list(c.location)
+    c.location = base
+    c.keyframe_insert("location", frame=start_frame)
+    if to_rotation_deg is not None:
+        c.keyframe_insert("rotation_euler", frame=start_frame)
+    # head bob: |sin| bounce at 2x step frequency, keyed every quarter-period between the endpoints
+    if bob_height > 0:
+        duration_s = (end_frame - start_frame) / max(fps, 1)
+        half_step = fps / (2 * step_rate)  # frames per bounce peak
+        n = int(duration_s * 2 * step_rate)
+        for k in range(1, n):
+            f = start_frame + k * half_step
+            if f >= end_frame:
+                break
+            t = (f - start_frame) / (end_frame - start_frame)
+            p = [base[i] + (to_location[i] - base[i]) * t for i in range(3)]
+            p[1] += bob_height * (k % 2)  # bounce peaks on odd half-steps, zero on even
+            c.location = p
+            c.keyframe_insert("location", frame=round(f))
+    c.location = to_location
+    c.keyframe_insert("location", frame=end_frame)
+    if to_rotation_deg is not None:
+        c.rotation_euler = _deg(to_rotation_deg)
+        c.keyframe_insert("rotation_euler", frame=end_frame)
+    _set_interp(c, "BEZIER", easing)
+    return {"camera": camera, "frames": [start_frame, end_frame], "bob_height": bob_height,
+            "step_rate": step_rate}
+
+
+def photo_path_check(camera: str, frames: list[int], photo_half_size: list[float], margin: float = 1.2,
+                     seam_window: list[float] | None = None) -> dict:
+    """EXACT camera-path safety check for a photo_to_scene build: projects the photo's edge lines (where the
+    mirror-fold margin begins) into the camera view at the given frames using Blender's own matrices - no
+    frustum approximations. For each frame reports where each fold line falls in the frame (0-1, None if
+    out of frame) and whether the pose is safe: a fold inside the seam_window (default [0.08, 0.9], i.e.
+    anywhere except a sliver at the very frame edge) would show mirrored / doubled content, and a view past
+    any margin-extended plane edge OR CORNER shows a hole. Calibrated on rendered ground truth: a fold 18%
+    in from the edge over detailed content (trees) read as an obvious mirrored blob, so near-edge folds are
+    only tolerated in the outer 8% of the frame. Check move endpoint frames after planning a path; tighten
+    poses that come back unsafe, then confirm with validate_frames probe renders."""
+    from bpy_extras.object_utils import world_to_camera_view
+    from mathutils import Vector
+    cam = _obj(camera)
+    sc = _scene()
+    hw, hh = photo_half_size
+    window = seam_window or [0.08, 0.9]
+    out = {}
+    for f in frames:
+        sc.frame_set(int(f))
+        edges = {
+            "left": [(-hw, -hh), (-hw, 0), (-hw, hh)],
+            "right": [(hw, -hh), (hw, 0), (hw, hh)],
+            "bottom": [(-hw, -hh), (0, -hh), (hw, -hh)],
+            "top": [(-hw, hh), (0, hh), (hw, hh)],
+        }
+        info = {}
+        hole = False
+        for side, pts in edges.items():
+            ndc = [world_to_camera_view(sc, cam, Vector((x, y, 0.0))) for x, y in pts]
+            inside = [p for p in ndc if p.z > 0 and -0.05 <= (p.x if side in ("left", "right") else p.y) <= 1.05]
+            if side in ("left", "right"):
+                pos = [round(float(p.x), 3) for p in ndc if p.z > 0]
+                inview = [p for p in pos if 0.0 <= p <= 1.0]
+                info[side] = inview[0] if inview else None
+            else:
+                pos = [round(float(p.y), 3) for p in ndc if p.z > 0]
+                inview = [p for p in pos if 0.0 <= p <= 1.0]
+                info[side] = inview[0] if inview else None
+            # hole: the margin edge (photo edge * margin) behind or inside the view means past the plane
+            if side in ("left", "right"):
+                xedge = hw * margin if side == "right" else -hw * margin
+                pe = world_to_camera_view(sc, cam, Vector((xedge, 0, 0.0)))
+                if pe.z <= 0 or 0.0 < float(pe.x) < 1.0:
+                    hole = True
+            else:
+                yedge = hh * margin if side == "top" else -hh * margin
+                pe = world_to_camera_view(sc, cam, Vector((0, yedge, 0.0)))
+                if pe.z <= 0 or 0.0 < float(pe.y) < 1.0:
+                    hole = True
+        # corners: edge midpoints can stay out of view while a yawed/panned camera sees past a corner
+        for cx in (-hw * margin, hw * margin):
+            for cy in (-hh * margin, hh * margin):
+                pc = world_to_camera_view(sc, cam, Vector((cx, cy, 0.0)))
+                if pc.z <= 0 or (0.0 < float(pc.x) < 1.0 and 0.0 < float(pc.y) < 1.0):
+                    hole = True
+        folds = {s: p for s, p in info.items() if p is not None and window[0] < p < window[1]}
+        out[str(f)] = {**info, "hole": hole, "unsafe_folds": folds,
+                       "safe": not hole and not folds}
+    return out
+
+
 # ----------------------------------------------------------------------------- render
 
 def _set_engine(engine):

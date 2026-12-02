@@ -70,38 +70,64 @@ def pose_exposure(cam_pos: list[float], rot_deg: list[float], half_w: float, hal
     return worst
 
 
+def _project(cam_pos: list[float], rot_deg: list[float], pt: tuple[float, float, float],
+             lens: float, sensor: float, res: tuple[int, int]) -> tuple[float, float] | None:
+    """Exact pinhole projection of a world point to NDC (0-1, y up), mirroring Blender's
+    world_to_camera_view (camera looks down local -Z, up is local +Y). None when behind the camera."""
+    tanh, tanv = _frustum_tans(lens, sensor, res[0], res[1])
+    r = _euler_mat(rot_deg)
+    d = (pt[0] - cam_pos[0], pt[1] - cam_pos[1], pt[2] - cam_pos[2])
+    lx = r[0][0] * d[0] + r[1][0] * d[1] + r[2][0] * d[2]
+    ly = r[0][1] * d[0] + r[1][1] * d[1] + r[2][1] * d[2]
+    lz = r[0][2] * d[0] + r[1][2] * d[1] + r[2][2] * d[2]
+    if lz >= -1e-9:
+        return None
+    return (0.5 + (lx / -lz) / (2 * tanh), 0.5 + (ly / -lz) / (2 * tanv))
+
+
 def pose_is_safe(cam_pos: list[float], rot_deg: list[float], half_w: float, half_h: float,
-                 margin: float = 1.2, depth_raise: float = 0.0, seam_window: tuple[float, float] = (0.2, 0.75),
+                 margin: float = 1.2, depth_raise: float = 0.0, seam_window: tuple[float, float] = (0.08, 0.9),
                  lens: float = 50.0, res: tuple[int, int] = (540, 960)) -> bool:
-    """True when a pose is safe to render, by construction:
+    """True when a pose is safe to render, by construction. Uses the SAME exact pinhole projection as the
+    photo_path_check tool (Blender's own world_to_camera_view), so the prevention layer and the exact
+    check layer never disagree (the earlier footprint-fraction approximation misjudged folds by ~0.17 NDC
+    and both missed bad poses and clamped good ones):
 
-    1. HOLE RULE: the frustum footprint on the photo plane must stay inside the whole (margin-extended)
-       plane - past it there is no geometry at all (dark slab / world background).
-    2. FOLD RULE: the fold line where the mirror extension begins must not cut through the central band of
-       the frame. Calibrated on rendered probes: a fold within the outer ~15% of the frame edge reads as a
-       natural continuation, and a frame that is almost entirely past the fold reads as continuous
-       (mirrored) content - but a fold crossing the middle band shows as a visible seam / doubled geometry.
+    1. HOLE RULE: any margin-extended plane edge midpoint or CORNER that falls behind the camera or inside
+       the frame means the camera sees past the geometry (dark slab / world background).
+    2. FOLD RULE: the fold line where the mirror extension begins must stay out of the seam_window
+       (default: everything except a sliver at the very frame edge). Calibrated on rendered ground truth:
+       a fold 18% in from the edge over detailed content (trees) shows an obvious mirrored blob, so only
+       the outer ~8-10% is tolerated.
 
-    depth_raise evaluates the footprint on a surface raised toward the camera, approximating depth
-    displacement of near content."""
-    pts = frustum_corners_on_plane(cam_pos, rot_deg, lens=lens, res=res, plane_z=depth_raise)
-    if any(math.isinf(px) or math.isinf(py) for px, py in pts):
-        return False
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    # 1. hole rule (with slack: near depth-displaced content occludes the far plane edge, so the
-    # footprint may reach ~15% past the plane before a hole actually shows)
-    if (max(abs(x) for x in xs) > half_w * margin * 1.15
-            or max(abs(y) for y in ys) > half_h * margin * 1.15):
-        return False
-    # 2. fold rule
-    for lo, hi, half in ((min(xs), max(xs), half_w), (min(ys), max(ys), half_h)):
-        span = max(hi - lo, 1e-9)
-        for edge in (-half, half):
-            if lo < edge < hi:
-                pos = (edge - lo) / span
-                if seam_window[0] < pos < seam_window[1]:
-                    return False
+    depth_raise is accepted for call-site compatibility; the exact projection on the plane at z=0 is what
+    the authority layer (photo_path_check) verifies, so it is what this layer uses too."""
+    hw, hh = half_w, half_h
+    edges = {
+        "left": [(-hw, -hh), (-hw, 0), (-hw, hh)],
+        "right": [(hw, -hh), (hw, 0), (hw, hh)],
+        "bottom": [(-hw, -hh), (0, -hh), (hw, -hh)],
+        "top": [(-hw, hh), (0, hh), (hw, hh)],
+    }
+    for side, pts in edges.items():
+        ndc = [_project(cam_pos, rot_deg, (x, y, 0.0), lens, 36.0, res) for x, y in pts]
+        if side in ("left", "right"):
+            inview = [p[0] for p in ndc if p is not None and 0.0 <= p[0] <= 1.0]
+        else:
+            inview = [p[1] for p in ndc if p is not None and 0.0 <= p[1] <= 1.0]
+        if inview and seam_window[0] < inview[0] < seam_window[1]:
+            return False
+    # hole rule: margin edge midpoints and the four margin corners
+    probes = [(hw * margin, 0.0), (-hw * margin, 0.0), (0.0, hh * margin), (0.0, -hh * margin)]
+    for x, y in probes:
+        p = _project(cam_pos, rot_deg, (x, y, 0.0), lens, 36.0, res)
+        if p is None or (0.0 < p[0] < 1.0 and 0.0 < p[1] < 1.0):
+            return False
+    for cx in (-hw * margin, hw * margin):
+        for cy in (-hh * margin, hh * margin):
+            p = _project(cam_pos, rot_deg, (cx, cy, 0.0), lens, 36.0, res)
+            if p is None or (0.0 < p[0] < 1.0 and 0.0 < p[1] < 1.0):
+                return False
     return True
 
 
@@ -120,7 +146,7 @@ def _first_limit(fn, lo: float, hi: float, steps: int = 60) -> float:
 
 def camera_envelope(half_w: float, half_h: float, depth_raise: float, cam_start: list[float],
                     margin: float = 1.2, lens: float = 50.0, res: tuple[int, int] = (540, 960),
-                    seam_window: tuple[float, float] = (0.2, 0.75), z_samples: int = 6) -> dict:
+                    seam_window: tuple[float, float] = (0.08, 0.9), z_samples: int = 6) -> dict:
     """Safe camera limits for a photo_to_scene build, sampled along the dolly axis (world Z here).
 
     Returns per-z-sample max lateral offset (x), vertical offset (y), pan angle (y euler deg) and tilt
@@ -182,7 +208,7 @@ def clamp_pose(cam_pos: list[float], rot_deg: list[float], env: dict) -> tuple[l
 
     def safe(px, py, tl, pn):
         return pose_is_safe([px, py, z], [tl, pn, roll], half_w, half_h, env.get("margin", 1.2),
-                            env["depth_raise"], tuple(env.get("seam_window", [0.2, 0.75])),
+                            env["depth_raise"], tuple(env.get("seam_window", [0.08, 0.9])),
                             env["lens"], tuple(env["resolution"]))
 
     x, y, tilt, pan = cam_pos[0], cam_pos[1], rot_deg[0], rot_deg[1]
