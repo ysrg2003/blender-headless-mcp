@@ -26,12 +26,12 @@ jobs:
           mkdir -p /tmp/bl && tar -xJf /tmp/blender.tar.xz -C /tmp/bl
           /tmp/bl/blender-5.3.0-linux-x64/blender --version | head -1
 
-      - name: Run tests (no GPU on runners: Cycles CPU / Workbench only)
+      - name: "Run tests (no GPU on runners: Cycles CPU / Workbench only)"
         env:
           BLENDER_BIN: /tmp/bl/blender-5.3.0-linux-x64/blender
         run: python -m pytest tests/ -q
 
-      - name: Render demo animation (rigged character + camera dolly, Cycles CPU)
+      - name: "Render demo animation (rigged character + camera dolly, Cycles CPU)"
         env:
           BLENDER_BIN: /tmp/bl/blender-5.3.0-linux-x64/blender
         run: python examples/demo_walk.py
