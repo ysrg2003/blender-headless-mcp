@@ -1690,3 +1690,330 @@ def blender_version() -> dict:
     _scene().render.engine = cur
     return {"version": bpy.app.version_string, "engines": engines,
             "note": "EEVEE needs a GPU/OpenGL; headless servers should use CYCLES or WORKBENCH"}
+
+
+# ----------------------------------------------------------------------------- scene builders (real 3D sets)
+
+def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_scale=4.0, bump=0.0,
+                  noise_wave=0.0):
+    """Principled material with an optional image texture (Generated coords, Mapping-scaled) and bump."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    bsdf.inputs["Roughness"].default_value = roughness
+    if base_color is not None:
+        bsdf.inputs["Base Color"].default_value = (*base_color[:3], 1.0)
+    tex = None
+    if image_path:
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images.load(os.path.abspath(image_path))
+        mapn = nt.nodes.new("ShaderNodeMapping")
+        coord = nt.nodes.new("ShaderNodeTexCoord")
+        mapn.inputs["Scale"].default_value = (tex_scale, tex_scale, tex_scale)
+        nt.links.new(coord.outputs["Generated"], mapn.inputs["Vector"])
+        nt.links.new(mapn.outputs["Vector"], tex.inputs["Vector"])
+        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    if noise_wave > 0.0:
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 2.5
+        noise.inputs["Detail"].default_value = 2.0
+        bn = nt.nodes.new("ShaderNodeBump")
+        bn.inputs["Strength"].default_value = noise_wave
+        bn.inputs["Distance"].default_value = 0.1
+        nt.links.new(noise.outputs["Fac"], bn.inputs["Height"])
+        nt.links.new(bn.outputs["Normal"], bsdf.inputs["Normal"])
+    elif bump > 0.0 and tex is not None:
+        bn = nt.nodes.new("ShaderNodeBump")
+        bn.inputs["Strength"].default_value = bump
+        nt.links.new(tex.outputs["Color"], bn.inputs["Height"])
+        nt.links.new(bn.outputs["Normal"], bsdf.inputs["Normal"])
+    return m
+
+
+def set_hdri_world(image_path: str, strength: float = 1.0, rotation_deg: float = 0.0, name: str = "World") -> dict:
+    """Set the world sky to an equirectangular HDRI (e.g. a Poly Haven CC0 .hdr downloaded beforehand).
+    This is the realism baseline for outdoor scenes: image-based lighting, real sky colour and reflections.
+    image_path: local .hdr/.exr file. strength: light energy multiplier (0.7-1.2 overcast). rotation_deg:
+    spins the sky around Z to place the sun/clouds where the shot needs them."""
+    sc = _scene()
+    w = bpy.data.worlds.get(name) or bpy.data.worlds.new(name)
+    w.use_nodes = True
+    sc.world = w
+    nt = w.node_tree
+    nt.nodes.clear()
+    outn = nt.nodes.new("ShaderNodeOutputWorld")
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.inputs["Strength"].default_value = strength
+    env = nt.nodes.new("ShaderNodeTexEnvironment")
+    env.image = bpy.data.images.load(os.path.abspath(image_path))
+    if rotation_deg:
+        mapping = nt.nodes.new("ShaderNodeMapping")
+        coord = nt.nodes.new("ShaderNodeTexCoord")
+        mapping.inputs["Rotation"].default_value[2] = math.radians(rotation_deg)
+        nt.links.new(coord.outputs["Generated"], mapping.inputs["Vector"])
+        nt.links.new(mapping.outputs["Vector"], env.inputs["Vector"])
+    nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+    nt.links.new(bg.outputs["Background"], outn.inputs["Surface"])
+    return {"world": w.name, "hdri": os.path.basename(image_path), "strength": strength}
+
+
+def add_tree(name: str = "Tree", location: list[float] | None = None, preset: str = "", height: float = 0.0,
+             seed: int = 0, levels: int = 3, leaves: bool = True) -> dict:
+    """Procedural tree via the bundled Sapling Tree Gen extension (enabled headless on demand). preset: a
+    Sapling preset name such as "Douglas Fir", "Small Pine", "White Birch" - unknown presets fall back to
+    the generic broadleaf default. height: metres; 0 keeps the preset's natural size. seed: variation.
+    levels: branch recursion (2 fast, 3 normal). Returns the parent EMPTY; the trunk is a bevelled curve
+    and the leaves a mesh, both parented to it, so move/rotate/scale the EMPTY.
+    SELF-CHECK: if Sapling yields no renderable geometry (known on headless 5.3: 0-vert leaf mesh and a
+    bare Curves object), the tool removes it and builds a procedural pine instead - the result always
+    renders. The 'engine' field in the return says which path produced the tree."""
+    import addon_utils
+    before = set(bpy.data.objects)
+    try:
+        addon_utils.enable("bl_ext.blender_org.sapling_tree_gen", default_set=False, persistent=False)
+    except Exception as e:
+        raise RuntimeError(f"Sapling Tree Gen extension unavailable: {e}")
+    kwargs: dict = {"seed": seed, "levels": levels}
+    if not leaves:
+        kwargs["leafLeaves"] = 0
+    if preset:
+        try:
+            bpy.ops.curve.tree_add(preset=preset, **kwargs)
+        except TypeError:
+            bpy.ops.curve.tree_add(**kwargs)  # unknown preset name: generic tree
+    else:
+        bpy.ops.curve.tree_add(**kwargs)
+    made = [o for o in bpy.data.objects if o not in before]
+    # self-check: Sapling 5.3 can produce an EMPTY tree headless (0-vert leaf mesh, bare Curves object)
+    usable = any(o.type == "MESH" and len(o.data.vertices) > 0 for o in made)
+    if not usable:
+        for o in made:
+            bpy.data.objects.remove(o)
+        root, made = _pine(name, location, max(height, 3.0) if height else 4.0, seed)
+        return {"tree": root.name, "parts": made, "preset": preset or "default",
+                "engine": "procedural-pine", "note": "Sapling produced no renderable geometry headless"}
+    root = bpy.data.objects.new(name, None)
+    _scene().collection.objects.link(root)
+    for o in made:
+        o.parent = root
+    if height > 0.0 and made:
+        import mathutils
+        bpy.context.view_layer.update()
+        zs = []
+        for o in made:
+            for c in o.bound_box:
+                zs.append((o.matrix_world @ mathutils.Vector(c)).z)
+        span = max(zs) - min(zs) if zs else 0.0
+        if span > 0.01:
+            root.scale = (height / span,) * 3
+    root.location = _vec3(location)
+    return {"tree": root.name, "parts": [o.name for o in made], "preset": preset or "default", "engine": "sapling"}
+
+
+def scatter_trees(name: str = "Trees", region: list[float] | None = None, count: int = 12, seed: int = 1,
+                  preset: str = "", height: list[float] | None = None, avoid: list | None = None,
+                  levels: int = 3) -> dict:
+    """Scatter `count` procedural trees (see add_tree) randomly over region [xmin, ymin, xmax, ymax]
+    (metres). avoid: list of [x, y, radius] circles to keep clear (buildings, paths). seed makes the
+    layout reproducible. height: [min, max] metres. Returns the tree EMPTY names."""
+    import random
+    xmin, ymin, xmax, ymax = region or [-10, -10, 10, 10]
+    hmin, hmax = (height or [2.5, 5.5])
+    rnd = random.Random(seed)
+    made = []
+    tries = 0
+    while len(made) < count and tries < count * 20:
+        tries += 1
+        x, y = rnd.uniform(xmin, xmax), rnd.uniform(ymin, ymax)
+        if any((x - ax) ** 2 + (y - ay) ** 2 < ar * ar for ax, ay, ar in (avoid or [])):
+            continue
+        i = len(made)
+        t = add_tree(name=f"{name}_{i:02d}", location=[x, y, 0.0], preset=preset,
+                     height=rnd.uniform(hmin, hmax), seed=seed * 1000 + i, levels=levels)
+        made.append(t["tree"])
+    return {"trees": made, "count": len(made)}
+
+
+def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -25.0, y_max: float = 45.0,
+                  shore_y: float = 8.0, land_height: float = 0.5, bed_depth: float = -0.8,
+                  far_shore_y: float = 0.0, subdiv: int = 48, seed: int = 3, image_path: str = "",
+                  color: list[float] | None = None, tex_scale: float = 6.0) -> dict:
+    """Landmass mesh for a lakeside scene: flat land at land_height metres, a gentle 7m slope down to the
+    water at shore_y, and a lake bed dipping to bed_depth past it, plus mild undulation. With
+    far_shore_y > shore_y the land rises back out of the water there (the far bank of a lake; leave 0
+    for open coastline). Built from a
+    subdivided grid so it UVs cleanly; image_path is a tiling ground texture (Poly Haven CC0 diffuse),
+    color a flat fallback. (A.N.T. Landscape was evaluated for this: it installs and enables headless on
+    5.3 but its operator creates no geometry without a UI context, so the terrain is procedural.)"""
+    span_y = y_max - y_min
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=subdiv + 1, y_subdivisions=subdiv + 1, size=1.0)
+    o = bpy.context.active_object
+    o.name = name
+    for v in o.data.vertices:
+        wx = v.co.x * size_x
+        wy = y_min + (v.co.y + 0.5) * span_y
+        if wy <= shore_y:
+            z = land_height + 0.12 * math.sin(wx * 0.35 + seed) * math.sin(wy * 0.3 + seed)
+        elif far_shore_y > shore_y and wy > far_shore_y:
+            z = min(land_height, bed_depth + (wy - far_shore_y) * (land_height - bed_depth) / 6.0)
+        else:
+            z = max(bed_depth, land_height - (wy - shore_y) * (land_height - bed_depth) / 7.0)
+        v.co.z = z
+    o.scale = (size_x, span_y, 1.0)
+    o.location = (0.0, (y_min + y_max) / 2.0, 0.0)
+    for p in o.data.polygons:
+        p.use_smooth = True
+    mat = _tex_material(f"{name}_Mat", image_path or None, color or [0.16, 0.24, 0.09],
+                        roughness=0.95, tex_scale=tex_scale)
+    o.data.materials.append(mat)
+    return _info(o)
+
+
+def build_path(name: str = "Path", points: list | None = None, width: float = 1.3, z: float = 0.53,
+               color: list[float] | None = None) -> dict:
+    """Dirt path: a flat ribbon mesh through the given [x, y] waypoints (metres) at height z, so the
+    walking camera has a readable route from the far framing to the cottage door."""
+    pts = points or [[0.5, -14], [0.2, -8], [0.5, -2.5]]
+    verts, faces = [], []
+    for i, (x, y) in enumerate(pts):
+        if i == 0:
+            dx, dy = pts[1][0] - x, pts[1][1] - y
+        elif i == len(pts) - 1:
+            dx, dy = x - pts[i - 1][0], y - pts[i - 1][1]
+        else:
+            dx, dy = pts[i + 1][0] - pts[i - 1][0], pts[i + 1][1] - pts[i - 1][1]
+        n = math.hypot(dx, dy) or 1.0
+        nx, ny = -dy / n * width / 2, dx / n * width / 2
+        verts += [(x - nx, y - ny, z), (x + nx, y + ny, z)]
+        if i:
+            k = i * 2
+            faces.append((k - 2, k - 1, k + 1, k))
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    o = bpy.data.objects.new(name, mesh)
+    _scene().collection.objects.link(o)
+    mesh.materials.append(_tex_material(f"{name}_Mat", None, color or [0.34, 0.26, 0.17], roughness=1.0))
+    return _info(o)
+
+
+def build_water(name: str = "Lake", location: list[float] | None = None, size: float = 60.0,
+                color: list[float] | None = None, roughness: float = 0.06, wave: float = 0.18) -> dict:
+    """Lake surface: a plane with a glossy Principled water material - low roughness so the HDRI sky and
+    shoreline reflect, and a noise-driven bump for wind ripples (Cycles-realistic reflections for free).
+    location: centre [x, y, z], z just above the terrain's water line. size: plane side in metres.
+    wave: bump strength 0 (mirror) to ~0.4 (choppy)."""
+    o = add_primitive("plane", name, location or [0, 22, 0.12], scale=[size, size, 1])
+    obj = _obj(o["object"] if "object" in o else o["name"])
+    obj.data.materials.append(_tex_material(f"{name}_Mat", None, color or [0.045, 0.10, 0.12],
+                                            roughness=roughness, noise_wave=wave))
+    return o
+
+
+def build_mountains(name: str = "Mountains", y: float = 48.0, span: float = 90.0, count: int = 6,
+                    height: list[float] | None = None, seed: int = 5,
+                    color: list[float] | None = None) -> dict:
+    """Low-poly mountain backdrop: `count` overlapping cones along the line y=`y`, x spread over `span`
+    metres. Desaturated blue-grey reads as atmospheric haze against the HDRI sky. Cheap to render; meant
+    for the far background behind a lake, not for close-ups."""
+    import random
+    hmin, hmax = (height or [6.0, 14.0])
+    rnd = random.Random(seed)
+    mat = _tex_material(f"{name}_Mat", None, color or [0.36, 0.42, 0.50], roughness=1.0)
+    made = []
+    for i in range(count):
+        x = -span / 2 + span * (i + 0.5) / count + rnd.uniform(-span / count / 3, span / count / 3)
+        h = rnd.uniform(hmin, hmax)
+        r = span / count * rnd.uniform(1.0, 1.6)
+        bpy.ops.mesh.primitive_cone_add(vertices=7, radius1=r, radius2=0, depth=h,
+                                        location=(x, y + rnd.uniform(-4, 4), h / 2 - 0.5))
+        o = bpy.context.active_object
+        o.name = f"{name}_{i:02d}"
+        o.data.materials.append(mat)
+        made.append(o.name)
+    return {"mountains": made, "count": len(made)}
+
+
+def build_cottage(name: str = "Cottage", location: list[float] | None = None, rotation_deg: float = 0.0,
+                  width: float = 4.0, depth: float = 3.4, wall_height: float = 2.5,
+                  roof_height: float = 1.5, stone_image: str = "",
+                  roof_color: list[float] | None = None) -> dict:
+    """Small stone cottage as a parented group: stone walls (optional stone image texture, e.g. Poly Haven
+    CC0 old_stone_wall), a gabled roof prism with overhang, door and two windows on the FRONT (-Y) face,
+    porch steps and a chimney. location: world position of the ground point under the cottage centre
+    (z = terrain height there). rotation_deg: spin around Z; the front faces -Y at 0. Simple but
+    believable at walking distance; matched to the reference photo's composition."""
+    gx, gy, gz = _vec3(location)
+    root = bpy.data.objects.new(name, None)
+    _scene().collection.objects.link(root)
+    root.location = (gx, gy, gz)
+    root.rotation_euler[2] = math.radians(rotation_deg)
+    parts = {}
+
+    def box(part, sx, sy, sz, cx, cy, cz, mat):
+        b = add_primitive("cube", f"{name}_{part}", [cx, cy, cz], scale=[sx / 2, sy / 2, sz / 2])
+        o = _obj(b["object"] if "object" in b else b["name"])
+        o.parent = root
+        o.data.materials.append(mat)
+        parts[part] = o.name
+        return o
+
+    stone = _tex_material(f"{name}_Stone", stone_image or None, [0.55, 0.52, 0.47],
+                          roughness=0.9, tex_scale=3.0, bump=0.3 if stone_image else 0.0)
+    roof_mat = _tex_material(f"{name}_Roof", None, roof_color or [0.30, 0.13, 0.10], roughness=0.7)
+    wood = _tex_material(f"{name}_Wood", None, [0.25, 0.15, 0.08], roughness=0.8)
+    glass = _tex_material(f"{name}_Glass", None, [0.85, 0.80, 0.60], roughness=0.15)
+
+    box("Walls", width, depth, wall_height, 0, 0, wall_height / 2, stone)
+    # gabled roof prism (ridge along X), overhanging the walls
+    hx, hy = (width + 0.5) / 2, (depth + 0.5) / 2
+    zt, za = wall_height, wall_height + roof_height
+    verts = [(-hx, -hy, zt), (hx, -hy, zt), (hx, hy, zt), (-hx, hy, zt), (-hx, 0, za), (hx, 0, za)]
+    faces = [(0, 1, 5, 4), (3, 4, 5, 2), (0, 4, 3), (1, 2, 5)]
+    mesh = bpy.data.meshes.new(f"{name}_RoofMesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    roof = bpy.data.objects.new(f"{name}_Roof", mesh)
+    _scene().collection.objects.link(roof)
+    roof.parent = root
+    mesh.materials.append(roof_mat)
+    parts["Roof"] = roof.name
+    # front door + windows on the -Y face, porch steps, chimney
+    box("Door", 0.9, 0.12, 1.9, 0.0, -depth / 2 - 0.02, 0.95, wood)
+    box("WindowL", 0.7, 0.10, 0.9, -width / 4 - 0.1, -depth / 2 - 0.02, 1.5, glass)
+    box("WindowR", 0.7, 0.10, 0.9, width / 4 + 0.1, -depth / 2 - 0.02, 1.5, glass)
+    box("Step1", 1.4, 0.5, 0.16, 0.0, -depth / 2 - 0.45, 0.08, stone)
+    box("Step2", 1.4, 0.5, 0.16, 0.0, -depth / 2 - 0.28, 0.24, stone)
+    box("Chimney", 0.5, 0.5, 1.1, width / 4, depth / 6, za + 0.2, stone)
+    return {"cottage": root.name, "parts": parts}
+
+
+def _pine(name, location, height, seed, bark_image=""):
+    """Procedural pine: trunk cylinder + stacked cones. Used by add_tree when Sapling yields nothing."""
+    import random
+    rnd = random.Random(seed)
+    root = bpy.data.objects.new(name, None)
+    _scene().collection.objects.link(root)
+    root.location = _vec3(location)
+    bark = _tex_material(f"{name}_Bark", bark_image or None, [0.30, 0.20, 0.12], roughness=0.95,
+                         tex_scale=2.0)
+    foliage = _tex_material(f"{name}_Foliage", None, [0.07, 0.16, 0.05], roughness=0.9, noise_wave=0.4)
+    trunk_h = height * 0.35
+    tr = add_primitive("cylinder", f"{name}_Trunk", [0, 0, trunk_h / 2],
+                       scale=[height * 0.03, height * 0.03, trunk_h / 2])
+    tro = _obj(tr["object"] if "object" in tr else tr["name"])
+    tro.parent = root
+    tro.data.materials.append(bark)
+    tiers = 4
+    for i in range(tiers):
+        frac = i / tiers
+        z = trunk_h * 0.6 + (height - trunk_h * 0.6) * frac
+        r = height * 0.22 * (1.0 - frac * 0.75) * rnd.uniform(0.9, 1.1)
+        d = height * 0.34 * (1.0 - frac * 0.3)
+        c = add_primitive("cone", f"{name}_Tier{i}", [rnd.uniform(-0.03, 0.03), rnd.uniform(-0.03, 0.03), z],
+                          scale=[2 * r, 2 * r, d], size=1.0)
+        co = _obj(c["object"] if "object" in c else c["name"])
+        co.parent = root
+        co.data.materials.append(foliage)
+    return root, ["trunk+tiers"]
