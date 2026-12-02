@@ -20,6 +20,9 @@ jobs:
       - name: Install package
         run: pip install .[test]
 
+      - name: Install ffmpeg (ffprobe for video checks)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Download Blender 5.3.0 (Linux x64)
         run: |
           curl -sSL -o /tmp/blender.tar.xz https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz

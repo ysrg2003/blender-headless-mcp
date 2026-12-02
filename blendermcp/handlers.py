@@ -699,6 +699,8 @@ def create_material(name: str, base_color: list[float] | None = None, metallic: 
     bsdf.inputs["Base Color"].default_value = (*(base_color or [0.8, 0.8, 0.8])[:3], 1.0)
     bsdf.inputs["Metallic"].default_value = metallic
     bsdf.inputs["Roughness"].default_value = roughness
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = min(0.35, roughness * 2.5)
     bsdf.inputs["Alpha"].default_value = alpha
     if emission_color is not None or emission_strength:
         bsdf.inputs["Emission Color"].default_value = (*(emission_color or [1, 1, 1])[:3], 1.0)
@@ -1695,8 +1697,10 @@ def blender_version() -> dict:
 # ----------------------------------------------------------------------------- scene builders (real 3D sets)
 
 def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_scale=4.0, bump=0.0,
-                  noise_wave=0.0):
-    """Principled material with an optional image texture (Generated coords, Mapping-scaled) and bump."""
+                  noise_wave=0.0, coord="Generated"):
+    """Principled material with an optional image texture (Mapping-scaled) and bump. coord: 'Generated'
+    (0-1 over the object's bbox - right for terrain/water) or 'Object' (local metres, undistorted by
+    object scale - right for buildings and parts)."""
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -1708,10 +1712,15 @@ def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_sca
     if image_path:
         tex = nt.nodes.new("ShaderNodeTexImage")
         tex.image = bpy.data.images.load(os.path.abspath(image_path))
+        if coord == "Object":
+            # box projection: sample the image along the dominant axis per face, otherwise every
+            # side face reads as one-axis stripes (flat projection uses only X/Y of the 3D coords)
+            tex.projection = "BOX"
+            tex.projection_blend = 0.15
         mapn = nt.nodes.new("ShaderNodeMapping")
         coord = nt.nodes.new("ShaderNodeTexCoord")
         mapn.inputs["Scale"].default_value = (tex_scale, tex_scale, tex_scale)
-        nt.links.new(coord.outputs["Generated"], mapn.inputs["Vector"])
+        nt.links.new(coord.outputs["Object" if coord == "Object" else "Generated"], mapn.inputs["Vector"])
         nt.links.new(mapn.outputs["Vector"], tex.inputs["Vector"])
         nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
     if noise_wave > 0.0:
@@ -1769,6 +1778,9 @@ def add_tree(name: str = "Tree", location: list[float] | None = None, preset: st
     bare Curves object), the tool removes it and builds a procedural pine instead - the result always
     renders. The 'engine' field in the return says which path produced the tree."""
     import addon_utils
+    loc = _vec3(location)
+    if loc[2] == 0.0:
+        loc[2] = _ground_z(loc[0], loc[1])  # sit ON the terrain, never float
     before = set(bpy.data.objects)
     try:
         addon_utils.enable("bl_ext.blender_org.sapling_tree_gen", default_set=False, persistent=False)
@@ -1790,7 +1802,7 @@ def add_tree(name: str = "Tree", location: list[float] | None = None, preset: st
     if not usable:
         for o in made:
             bpy.data.objects.remove(o)
-        root, made = _pine(name, location, max(height, 3.0) if height else 4.0, seed)
+        root, made = _pine(name, list(loc), max(height, 3.0) if height else 4.0, seed)
         return {"tree": root.name, "parts": made, "preset": preset or "default",
                 "engine": "procedural-pine", "note": "Sapling produced no renderable geometry headless"}
     root = bpy.data.objects.new(name, None)
@@ -1807,7 +1819,7 @@ def add_tree(name: str = "Tree", location: list[float] | None = None, preset: st
         span = max(zs) - min(zs) if zs else 0.0
         if span > 0.01:
             root.scale = (height / span,) * 3
-    root.location = _vec3(location)
+    root.location = loc
     return {"tree": root.name, "parts": [o.name for o in made], "preset": preset or "default", "engine": "sapling"}
 
 
@@ -1867,13 +1879,31 @@ def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -2
     mat = _tex_material(f"{name}_Mat", image_path or None, color or [0.16, 0.24, 0.09],
                         roughness=0.95, tex_scale=tex_scale)
     o.data.materials.append(mat)
+    _scene()["terrain_params"] = {"shore_y": shore_y, "land_height": land_height,
+                                  "bed_depth": bed_depth, "far_shore_y": far_shore_y, "seed": seed}
     return _info(o)
 
 
+def _ground_z(x: float, y: float) -> float:
+    """Terrain surface height at (x, y) per the params build_terrain stored on the scene (0.0 without one).
+    Used by add_tree/scatter_trees so plants sit ON the terrain instead of floating or sinking."""
+    p = _scene().get("terrain_params")
+    if not p:
+        return 0.0
+    shore_y, land_h, bed, far = p["shore_y"], p["land_height"], p["bed_depth"], p["far_shore_y"]
+    if y <= shore_y:
+        return land_h + 0.12 * math.sin(x * 0.35 + p["seed"]) * math.sin(y * 0.3 + p["seed"])
+    if far > shore_y and y > far:
+        return min(land_h, bed + (y - far) * (land_h - bed) / 6.0)
+    return max(bed, land_h - (y - shore_y) * (land_h - bed) / 7.0)
+
+
 def build_path(name: str = "Path", points: list | None = None, width: float = 1.3, z: float = 0.53,
-               color: list[float] | None = None) -> dict:
+               color: list[float] | None = None, image_path: str = "", tex_scale: float = 30.0,
+               bump: float = 0.0) -> dict:
     """Dirt path: a flat ribbon mesh through the given [x, y] waypoints (metres) at height z, so the
-    walking camera has a readable route from the far framing to the cottage door."""
+    walking camera has a readable route from the far framing to the cottage door. image_path: optional
+    tiling ground texture (gravel/dirt); otherwise a flat color. bump: noise-free image bump strength."""
     pts = points or [[0.5, -14], [0.2, -8], [0.5, -2.5]]
     verts, faces = [], []
     for i, (x, y) in enumerate(pts):
@@ -1894,7 +1924,8 @@ def build_path(name: str = "Path", points: list | None = None, width: float = 1.
     mesh.update()
     o = bpy.data.objects.new(name, mesh)
     _scene().collection.objects.link(o)
-    mesh.materials.append(_tex_material(f"{name}_Mat", None, color or [0.34, 0.26, 0.17], roughness=1.0))
+    mesh.materials.append(_tex_material(f"{name}_Mat", image_path or None, color or [0.34, 0.26, 0.17],
+                                        roughness=1.0, tex_scale=tex_scale, bump=bump))
     return _info(o)
 
 
@@ -1906,32 +1937,39 @@ def build_water(name: str = "Lake", location: list[float] | None = None, size: f
     wave: bump strength 0 (mirror) to ~0.4 (choppy)."""
     o = add_primitive("plane", name, location or [0, 22, 0.12], scale=[size, size, 1])
     obj = _obj(o["object"] if "object" in o else o["name"])
-    obj.data.materials.append(_tex_material(f"{name}_Mat", None, color or [0.045, 0.10, 0.12],
+    obj.data.materials.append(_tex_material(f"{name}_Mat", None, color or [0.03, 0.07, 0.09],
                                             roughness=roughness, noise_wave=wave))
     return o
 
 
 def build_mountains(name: str = "Mountains", y: float = 48.0, span: float = 90.0, count: int = 6,
                     height: list[float] | None = None, seed: int = 5,
-                    color: list[float] | None = None) -> dict:
+                    color: list[float] | None = None, rows: int = 1) -> dict:
     """Low-poly mountain backdrop: `count` overlapping cones along the line y=`y`, x spread over `span`
-    metres. Desaturated blue-grey reads as atmospheric haze against the HDRI sky. Cheap to render; meant
-    for the far background behind a lake, not for close-ups."""
+    metres. rows > 1 adds depth layers behind the first, each hazier and a little lower, so the horizon
+    reads as receding ridges instead of one row of triangles. Desaturated blue-grey reads as atmospheric
+    haze against the HDRI sky. Cheap to render; meant for the far background, not close-ups."""
     import random
     hmin, hmax = (height or [6.0, 14.0])
+    base = color or [0.36, 0.42, 0.50]
     rnd = random.Random(seed)
-    mat = _tex_material(f"{name}_Mat", None, color or [0.36, 0.42, 0.50], roughness=1.0)
     made = []
-    for i in range(count):
-        x = -span / 2 + span * (i + 0.5) / count + rnd.uniform(-span / count / 3, span / count / 3)
-        h = rnd.uniform(hmin, hmax)
-        r = span / count * rnd.uniform(1.0, 1.6)
-        bpy.ops.mesh.primitive_cone_add(vertices=7, radius1=r, radius2=0, depth=h,
-                                        location=(x, y + rnd.uniform(-4, 4), h / 2 - 0.5))
-        o = bpy.context.active_object
-        o.name = f"{name}_{i:02d}"
-        o.data.materials.append(mat)
-        made.append(o.name)
+    for row in range(max(1, rows)):
+        fade = row * 0.35
+        rc = [c + (0.66 - c) * min(fade, 0.7) for c in base]
+        mat = _tex_material(f"{name}_Mat{row}", None, rc, roughness=1.0)
+        yy = y + row * 9.0
+        for i in range(count):
+            x = (-span / 2 + span * (i + 0.5 + 0.5 * (row % 2)) / count
+                 + rnd.uniform(-span / count / 3, span / count / 3))
+            h = rnd.uniform(hmin, hmax) * (1.0 - row * 0.15)
+            r = span / count * rnd.uniform(1.2, 1.8)
+            bpy.ops.mesh.primitive_cone_add(vertices=rnd.choice((5, 6, 7, 8)), radius1=r, radius2=0,
+                                            depth=h, location=(x, yy + rnd.uniform(-4, 4), h / 2 - 0.5))
+            o = bpy.context.active_object
+            o.name = f"{name}_r{row}_{i:02d}"
+            o.data.materials.append(mat)
+            made.append(o.name)
     return {"mountains": made, "count": len(made)}
 
 
@@ -1960,10 +1998,11 @@ def build_cottage(name: str = "Cottage", location: list[float] | None = None, ro
         return o
 
     stone = _tex_material(f"{name}_Stone", stone_image or None, [0.55, 0.52, 0.47],
-                          roughness=0.9, tex_scale=3.0, bump=0.3 if stone_image else 0.0)
+                          roughness=0.9, tex_scale=0.6, bump=0.3 if stone_image else 0.0, coord="Object")
     roof_mat = _tex_material(f"{name}_Roof", None, roof_color or [0.30, 0.13, 0.10], roughness=0.7)
     wood = _tex_material(f"{name}_Wood", None, [0.25, 0.15, 0.08], roughness=0.8)
-    glass = _tex_material(f"{name}_Glass", None, [0.85, 0.80, 0.60], roughness=0.15)
+    trim = _tex_material(f"{name}_Trim", None, [0.85, 0.83, 0.78], roughness=0.7)
+    glass = _tex_material(f"{name}_Glass", None, [0.13, 0.17, 0.22], roughness=0.08)
 
     box("Walls", width, depth, wall_height, 0, 0, wall_height / 2, stone)
     # gabled roof prism (ridge along X), overhanging the walls
@@ -1979,10 +2018,13 @@ def build_cottage(name: str = "Cottage", location: list[float] | None = None, ro
     roof.parent = root
     mesh.materials.append(roof_mat)
     parts["Roof"] = roof.name
-    # front door + windows on the -Y face, porch steps, chimney
-    box("Door", 0.9, 0.12, 1.9, 0.0, -depth / 2 - 0.02, 0.95, wood)
-    box("WindowL", 0.7, 0.10, 0.9, -width / 4 - 0.1, -depth / 2 - 0.02, 1.5, glass)
-    box("WindowR", 0.7, 0.10, 0.9, width / 4 + 0.1, -depth / 2 - 0.02, 1.5, glass)
+    # front door + windows on the -Y face: trim frames with inset glass/panel so openings read as
+    # openings, not flat decals; plus porch steps and chimney
+    box("DoorFrame", 1.1, 0.10, 2.1, 0.0, -depth / 2 - 0.01, 1.05, trim)
+    box("Door", 0.9, 0.10, 1.9, 0.0, -depth / 2 - 0.05, 0.95, wood)
+    for side, wx in (("WindowL", -width / 4 - 0.1), ("WindowR", width / 4 + 0.1)):
+        box(side + "Frame", 0.9, 0.10, 1.1, wx, -depth / 2 - 0.01, 1.5, trim)
+        box(side, 0.7, 0.06, 0.9, wx, -depth / 2 - 0.04, 1.5, glass)
     box("Step1", 1.4, 0.5, 0.16, 0.0, -depth / 2 - 0.45, 0.08, stone)
     box("Step2", 1.4, 0.5, 0.16, 0.0, -depth / 2 - 0.28, 0.24, stone)
     box("Chimney", 0.5, 0.5, 1.1, width / 4, depth / 6, za + 0.2, stone)

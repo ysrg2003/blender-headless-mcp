@@ -31,7 +31,7 @@ CAM_START = [0.8, -18.0, 1.7]      # far framing on the path, eye height
 CAM_END = [0.4, -8.5, 1.7]         # in front of the cottage, far enough to take it in
 ROT_START = [90, 0, 11]            # horizontal, angled toward the cottage
 ROT_END = [90, 0, 13]              # arrival: cottage fills the left of frame
-ROT_SETTLE = [90, 0, -12]          # turned to the open shore on the right
+ROT_SETTLE = [90, 0, -16]          # turned to the open shore on the right
 
 
 def build(b: Bridge) -> str:
@@ -41,20 +41,22 @@ def build(b: Bridge) -> str:
     b.call("set_hdri_world", {"image_path": os.path.join(ASSETS, "sky_overcast_1k.hdr"), "strength": 0.9})
     b.call("build_terrain", {"shore_y": 8.0, "y_max": 80.0, "far_shore_y": 28.0,
                              "image_path": os.path.join(ASSETS, "forest_floor_diff_1k.jpg"),
-                             "tex_scale": 8.0})
-    b.call("build_water", {"location": [0, 38, 0.12], "size": 90.0})
+                             "tex_scale": 48.0})
+    b.call("build_water", {"location": [0, 38, 0.12], "size": 90.0, "color": [0.02, 0.05, 0.07], "roughness": 0.26, "wave": 0.3})
     b.call("build_path", {"points": [[0.5, -18], [0.2, -10], [0.4, -4], [0.0, -2.2]], "width": 0.9,
-                          "color": [0.22, 0.16, 0.10]})
+                          "color": [0.22, 0.16, 0.10],
+                          "image_path": os.path.join(ASSETS, "forest_floor_diff_1k.jpg"),
+                          "tex_scale": 30.0, "bump": 0.4})
     b.call("build_cottage", {"location": [-2.2, 2.0, 0.45],
                              "stone_image": os.path.join(ASSETS, "old_stone_wall_diff_1k.jpg")})
     b.call("scatter_trees", {"name": "CottageTrees", "region": [-9, -1, -3.8, 7], "count": 6, "seed": 11,
                              "preset": "Douglas Fir", "height": [3.0, 5.0],
                              "avoid": [[-2.2, 2.0, 3.2], [0.3, -6.0, 2.0]]})
-    b.call("scatter_trees", {"name": "FarShore", "region": [-28, 32, 28, 39], "count": 10, "seed": 22,
+    b.call("scatter_trees", {"name": "FarShore", "region": [-28, 34, 28, 42], "count": 10, "seed": 22,
                              "preset": "Douglas Fir", "height": [4.0, 7.0], "levels": 2})
     b.call("scatter_trees", {"name": "Slope", "region": [-32, 40, 32, 50], "count": 8, "seed": 33,
                              "preset": "Small Pine", "height": [3.0, 6.0], "levels": 2})
-    b.call("build_mountains", {"y": 70.0, "span": 140.0, "count": 6, "seed": 5,
+    b.call("build_mountains", {"y": 70.0, "span": 140.0, "count": 6, "seed": 5, "rows": 2,
                                "height": [10.0, 20.0], "color": [0.45, 0.52, 0.60]})
     cam = b.call("add_camera", {"name": "Cam", "lens": 35.0})
     name = cam.get("camera", cam.get("name", "Cam"))

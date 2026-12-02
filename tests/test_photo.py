@@ -36,7 +36,7 @@ def test_photo_to_scene_builds_mesh_and_camera(scene, photo_inputs, tmp_path):
     zmax = scene.call("exec_python", {"code": "import bpy; result = max(v.co.z for v in bpy.data.objects['%s'].data.vertices)" % r["mesh"]})["result"]
     assert zmax > 0.05
     png = str(tmp_path / "photo.png")
-    scene.call("render_frame", {"path": png, "frame": 1})
+    scene.call("render_frame", {"path": png, "frame": 1, "engine": "WORKBENCH"})  # EEVEE needs a GPU; runners have none
     assert os.path.getsize(png) > 1000
 
 
