@@ -42,27 +42,28 @@ def build(b: Bridge) -> str:
     b.call("build_terrain", {"shore_y": 8.0, "y_max": 80.0, "far_shore_y": 28.0,
                              "far_land_height": 1.6,
                              "image_path": os.path.join(ASSETS, "forest_floor_diff_1k.jpg"),
-                             "tex_scale": 48.0})
+                             "tex_scale": 48.0, "subdiv": 96, "mute": 0.35})
     b.call("build_water", {"location": [0, 38, 0.12], "size": 90.0, "color": [0.02, 0.05, 0.07], "roughness": 0.26, "wave": 0.3})
     b.call("build_path", {"points": [[0.5, -18], [0.2, -10], [0.4, -4], [0.0, -2.2]], "width": 0.9,
                           "color": [0.22, 0.16, 0.10],
                           "image_path": os.path.join(ASSETS, "forest_floor_diff_1k.jpg"),
-                          "tex_scale": 30.0, "bump": 0.4})
+                          "tex_scale": 30.0, "bump": 0.4, "mute": 0.35})
     b.call("build_cottage", {"location": [-2.2, 2.0, 0.45],
                              "stone_image": os.path.join(ASSETS, "old_stone_wall_diff_1k.jpg"),
                              "roof_image": os.path.join(ASSETS, "clay_roof_tiles_02_diff_1k.jpg")})
     bark = os.path.join(ASSETS, "bark_brown_02_diff_1k.jpg")
+    leaf = os.path.join(ASSETS, "leaf_sprite.png")
     t1 = b.call("scatter_trees", {"name": "CottageTrees", "region": [-9, -1, -3.8, 7], "count": 6,
-                                  "seed": 11, "engine": "mtree", "bark_image": bark,
+                                  "seed": 11, "engine": "mtree", "bark_image": bark, "leaf_image": leaf,
                                   "height": [3.0, 5.0],
                                   "avoid": [[-2.2, 2.0, 3.2], [0.3, -6.0, 2.0]]})
     print("CottageTrees engine:", t1.get("engine"), t1.get("note", ""))
     t2 = b.call("scatter_trees", {"name": "FarShore", "region": [-28, 34, 28, 42], "count": 10,
-                                  "seed": 22, "engine": "mtree", "bark_image": bark,
+                                  "seed": 22, "engine": "mtree", "bark_image": bark, "leaf_image": leaf,
                                   "height": [4.0, 7.0], "levels": 2})
     print("FarShore engine:", t2.get("engine"), t2.get("note", ""))
     t3 = b.call("scatter_trees", {"name": "Slope", "region": [-32, 40, 32, 50], "count": 8,
-                                  "seed": 33, "engine": "skin", "bark_image": bark,
+                                  "seed": 33, "engine": "skin", "bark_image": bark, "leaf_image": leaf,
                                   "height": [3.0, 6.0], "levels": 2})
     print("Slope engine:", t3.get("engine"))
     b.call("build_mountains", {"y": 70.0, "span": 140.0, "count": 6, "seed": 5, "rows": 2,

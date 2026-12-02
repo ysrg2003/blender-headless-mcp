@@ -1699,10 +1699,11 @@ def blender_version() -> dict:
 # ----------------------------------------------------------------------------- scene builders (real 3D sets)
 
 def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_scale=4.0, bump=0.0,
-                  noise_wave=0.0, coord="Generated"):
+                  noise_wave=0.0, coord="Generated", mute: float = 0.0):
     """Principled material with an optional image texture (Mapping-scaled) and bump. coord: 'Generated'
     (0-1 over the object's bbox - right for terrain/water) or 'Object' (local metres, undistorted by
-    object scale - right for buildings and parts)."""
+    object scale - right for buildings and parts). mute: 0-1 desaturates/darkens the texture toward a
+    muted natural palette (bright autumn ground reads garish at 0)."""
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -1724,7 +1725,14 @@ def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_sca
         mapn.inputs["Scale"].default_value = (tex_scale, tex_scale, tex_scale)
         nt.links.new(coord.outputs["Object" if coord == "Object" else "Generated"], mapn.inputs["Vector"])
         nt.links.new(mapn.outputs["Vector"], tex.inputs["Vector"])
-        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        if mute > 0.0:
+            hs = nt.nodes.new("ShaderNodeHueSaturation")
+            hs.inputs["Saturation"].default_value = max(0.05, 1.0 - mute)
+            hs.inputs["Value"].default_value = max(0.3, 1.0 - mute * 0.5)
+            nt.links.new(tex.outputs["Color"], hs.inputs["Color"])
+            nt.links.new(hs.outputs["Color"], bsdf.inputs["Base Color"])
+        else:
+            nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
     if noise_wave > 0.0:
         noise = nt.nodes.new("ShaderNodeTexNoise")
         noise.inputs["Scale"].default_value = 2.5
@@ -1777,14 +1785,18 @@ out_blend, seed, target = argv[0], int(argv[1]), int(argv[2])
 addon_utils.enable("bl_ext.blender_org.modular_tree")
 bpy.ops.mtree.quick_generate(seed=seed)
 tree = next(o for o in bpy.context.scene.objects if o.name.startswith("Tree"))
-# leaves come from a GN modifier whose billboards misbehave headless (camera input unset) and whose
-# memory spike is the OOM source - drop them; the caller grows a procedural canopy on the real trunk.
+# the GN leaf-scatter modifier misbehaves headless (camera input unset) and is the OOM source - remove
+# it, but KEEP the leaf-cluster template mesh: the caller scatters copies of it as the canopy.
 mod = next((m for m in tree.modifiers if m.type == "NODES"), None)
 if mod is not None:
     tree.modifiers.remove(mod)
 leaf = next((o for o in bpy.context.scene.objects if o.name.startswith("Leaf")), None)
 if leaf is not None:
-    bpy.data.objects.remove(leaf)
+    leaf.name = "MtreeLeafTpl"
+green = bpy.data.materials.new("MtreeLeaf")
+green.diffuse_color = (0.09, 0.18, 0.05, 1.0)
+if leaf is not None and len(leaf.data.materials) == 0:
+    leaf.data.materials.append(green)
 bark = bpy.data.materials.new("MtreeBark")
 bark.diffuse_color = (0.30, 0.20, 0.12, 1.0)
 if len(tree.data.materials) == 0:
@@ -1796,7 +1808,7 @@ if v > target > 0:
     bpy.context.view_layer.objects.active = tree
     bpy.ops.object.modifier_apply(modifier="Dec")
 for o in list(bpy.context.scene.objects):
-    if o is not tree:
+    if o is not tree and o.name != "MtreeLeafTpl":
         bpy.data.objects.remove(o)
 tree.name = "MtreeTemplate"
 bpy.ops.wm.save_as_mainfile(filepath=out_blend)
@@ -1813,7 +1825,7 @@ def _mtree_template(seed: int, target_verts: int = 8000, attempts: int = 3):
     import subprocess, tempfile
     cache_dir = os.path.join(tempfile.gettempdir(), "blender_mcp_tree_cache")
     os.makedirs(cache_dir, exist_ok=True)
-    blend = os.path.join(cache_dir, f"mtree_s{seed}_t{target_verts}.blend")
+    blend = os.path.join(cache_dir, f"mtree_s{seed}_t{target_verts}_v2.blend")
     if not os.path.exists(blend):
         script = os.path.join(cache_dir, "_mtree_gen.py")
         with open(script, "w") as f:
@@ -1832,18 +1844,60 @@ def _mtree_template(seed: int, target_verts: int = 8000, attempts: int = 3):
         if not ok:
             return None
     with bpy.data.libraries.load(blend) as (src, dst):
-        dst.objects = ["MtreeTemplate"]
+        dst.objects = ["MtreeTemplate", "MtreeLeafTpl"]
     tpl = dst.objects[0]
     tpl.name = f"MtreeTemplate_s{seed}"
     _scene().collection.objects.link(tpl)
-    return tpl
+    leaf = dst.objects[1] if dst.objects[1] else None
+    if leaf is not None:
+        leaf.name = f"MtreeLeafTpl_s{seed}"
+        _scene().collection.objects.link(leaf)
+        leaf.hide_render = True
+        leaf.hide_viewport = True
+    return tpl, leaf
 
 
-def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 7, leaf_color=None):
-    """Procedural canopy on a bare branchy trunk: greedily pick spread-out verts in the upper 45% of
-    mesh_obj's mesh as canopy anchors, put a jittered ico-sphere foliage blob on each, parented to
-    `parent` (mesh space = parent-local space). Reads as a full crown at any distance, costs almost
-    nothing, deterministic per seed."""
+def _leaf_card_material(name, image_path):
+    """Alpha-carded leaf material: a leaf-cluster sprite (RGBA) on Principled with its alpha driving the
+    surface alpha, dithered so cards cut out correctly in Cycles."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    bsdf.inputs["Roughness"].default_value = 0.7
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = bpy.data.images.load(os.path.abspath(image_path))
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+    for attr, val in (("surface_render_method", "DITHERED"), ("blend_method", "CLIP")):
+        try:
+            setattr(m, attr, val)
+            break
+        except Exception:
+            continue
+    return m
+
+
+def _unit_quad_mesh(name):
+    me = bpy.data.meshes.get(name)
+    if me:
+        return me
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([(-0.5, 0, -0.5), (0.5, 0, -0.5), (0.5, 0, 0.5), (-0.5, 0, 0.5)], [], [(0, 1, 2, 3)])
+    uv = me.uv_layers.new(name="UVMap")
+    for i, co in enumerate([(0, 0), (1, 0), (1, 1), (0, 1)]):
+        uv.data[i].uv = co
+    me.update()
+    return me
+
+
+def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, leaf_color=None,
+                   leaf_tpl=None, leaf_image: str = ""):
+    """Procedural canopy on a bare branchy trunk: anchors are a seeded random subset of upper-branch
+    verts (clusters land where branch verts concentrate - the tips). Foliage per anchor, parented to
+    `parent` (mesh space = parent-local space): alpha leaf-cards when leaf_image is given (a leaf-cluster
+    sprite - the realistic route), else linked copies of leaf_tpl's mesh, else jittered ico blobs.
+    Deterministic per seed."""
     import random
     rnd = random.Random(seed)
     verts = [v.co.copy() for v in mesh_obj.data.vertices]
@@ -1851,19 +1905,44 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 7, l
         return []
     zs = [v.z for v in verts]
     zmin, zmax = min(zs), max(zs)
-    thr = zmin + (zmax - zmin) * 0.55
-    spread = (zmax - zmin) * 0.20
-    cands = sorted((v for v in verts if v.z > thr), key=lambda v: -v.z)
-    anchors = []
-    for v in cands:
-        if all((v - a).length > spread for a in anchors):
-            anchors.append(v)
-        if len(anchors) >= max_blobs:
-            break
+    thr = zmin + (zmax - zmin) * 0.45
+    spread = (zmax - zmin) * 0.16
+    cands = [v for v in verts if v.z > thr]
+    rnd.shuffle(cands)
+    anchors = cands[:max_blobs]  # random subset: clusters land where branch verts concentrate (tips)
+    made = []
+    if leaf_image:
+        quad = _unit_quad_mesh("LeafCardQuad")
+        mat = _leaf_card_material(f"{name}_LeafMat", leaf_image)
+        for i, a in enumerate(anchors):
+            d = bpy.data.objects.new(f"{name}_Canopy{i}", quad)
+            _scene().collection.objects.link(d)
+            d.parent = parent
+            d.location = (a.x, a.y, a.z)
+            d.rotation_euler = (rnd.uniform(0, 6.283), rnd.uniform(0, 6.283), rnd.uniform(0, 6.283))
+            s = (zmax - zmin) * rnd.uniform(0.10, 0.16)
+            d.scale = (s, s, s)
+            if len(d.data.materials) == 0 and len(d.data.polygons) > 0:
+                d.data.materials.append(mat)
+            made.append(d.name)
+        return made
+    if leaf_tpl is not None:
+        lb = [leaf_tpl.matrix_world @ Vector(c) for c in leaf_tpl.bound_box]
+        ldim = max((max(v[i] for v in lb) - min(v[i] for v in lb)) for i in range(3)) or 1.0
+        base_scale = (zmax - zmin) * 0.09 / ldim  # small clusters that merge into one crown
+        for i, a in enumerate(anchors):
+            d = bpy.data.objects.new(f"{name}_Canopy{i}", leaf_tpl.data)
+            _scene().collection.objects.link(d)
+            d.parent = parent
+            d.location = (a.x, a.y, a.z)
+            d.rotation_euler = (rnd.uniform(0, 6.283), rnd.uniform(0, 6.283), rnd.uniform(0, 6.283))
+            s = base_scale * rnd.uniform(0.8, 1.4)
+            d.scale = (s, s, s)
+            made.append(d.name)
+        return made
     foliage = _tex_material(f"{name}_Foliage", None, leaf_color or [0.07, 0.16, 0.05],
                             roughness=0.9, noise_wave=0.5)
-    made = []
-    for i, a in enumerate(anchors):
+    for i, a in enumerate(anchors[:12]):
         r = rnd.uniform(0.75, 1.15) * spread
         bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=1.0,
                                               location=(a.x, a.y, a.z + r * 0.25))
@@ -1952,7 +2031,7 @@ def _skin_tree(name, location, height, seed, bark_image=""):
 
 def add_tree(name: str = "Tree", location: list[float] | None = None, preset: str = "", height: float = 0.0,
              seed: int = 0, levels: int = 3, leaves: bool = True, engine: str = "auto",
-             bark_image: str = "") -> dict:
+             bark_image: str = "", leaf_image: str = "") -> dict:
     """Procedural tree with a self-checking engine chain. engine="auto" (default) tries, in order:
     "mtree" (Modular Tree extension: real branching trunk + scattered leaves; the template is baked in a
     throwaway Blender process and cached, so its headless memory spikes can never kill the live scene),
@@ -1968,13 +2047,16 @@ def add_tree(name: str = "Tree", location: list[float] | None = None, preset: st
     h = max(height, 3.0) if height else 4.0
     notes = []
     if engine in ("auto", "mtree"):
-        tpl = _mtree_template(seed)
+        res = _mtree_template(seed)
+        tpl, leaf_tpl = res if res else (None, None)
         if tpl is not None:
             _retexture_mtree(tpl, name, bark_image)
+            if leaf_tpl is not None:
+                _retexture_mtree(leaf_tpl, f"{name}_Lf", "")
             root = bpy.data.objects.new(name, None)
             _scene().collection.objects.link(root)
             tpl.parent = root
-            canopy = _attach_canopy(tpl, tpl, name, seed)
+            canopy = _attach_canopy(tpl, tpl, name, seed, leaf_tpl=leaf_tpl, leaf_image=leaf_image)
             bpy.context.view_layer.update()
             zs = [(tpl.matrix_world @ Vector(c)).z for c in tpl.bound_box]
             span = max(zs) - min(zs) if zs else 0.0
@@ -2056,7 +2138,8 @@ def _retexture_mtree(tpl, name: str, bark_image: str) -> None:
 
 def scatter_trees(name: str = "Trees", region: list[float] | None = None, count: int = 12, seed: int = 1,
                   preset: str = "", height: list[float] | None = None, avoid: list | None = None,
-                  levels: int = 3, engine: str = "auto", bark_image: str = "") -> dict:
+                  levels: int = 3, engine: str = "auto", bark_image: str = "",
+                  leaf_image: str = "") -> dict:
     """Scatter `count` procedural trees (see add_tree) randomly over region [xmin, ymin, xmax, ymax]
     (metres). avoid: list of [x, y, radius] circles to keep clear (buildings, paths). seed makes the
     layout reproducible. height: [min, max] metres. engine: same chain as add_tree; when the mtree engine
@@ -2076,9 +2159,12 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
             continue
         spots.append((x, y))
     if engine in ("auto", "mtree"):
-        tpl = _mtree_template(seed)
+        res = _mtree_template(seed)
+        tpl, leaf_tpl = res if res else (None, None)
         if tpl is not None:
             _retexture_mtree(tpl, f"{name}_Tpl", bark_image)
+            if leaf_tpl is not None:
+                _retexture_mtree(leaf_tpl, f"{name}_Lf", "")
             bpy.context.view_layer.update()
             zs = [(tpl.matrix_world @ Vector(c)).z for c in tpl.bound_box]
             span = max(zs) - min(zs) if zs else 0.0
@@ -2091,7 +2177,8 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
                 inst = bpy.data.objects.new(f"{name}_{i:02d}_M", tpl.data)
                 _scene().collection.objects.link(inst)
                 inst.parent = root
-                _attach_canopy(tpl, inst, f"{name}_{i:02d}", seed * 100 + i, max_blobs=5)
+                _attach_canopy(tpl, inst, f"{name}_{i:02d}", seed * 100 + i, max_blobs=90,
+                               leaf_tpl=leaf_tpl, leaf_image=leaf_image)
                 jitter = rnd.uniform(0.85, 1.15)
                 h = rnd.uniform(hmin, hmax)
                 if span > 0.01:
@@ -2107,7 +2194,7 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
     for i, (x, y) in enumerate(spots):
         t = add_tree(name=f"{name}_{i:02d}", location=[x, y, 0.0], preset=preset,
                      height=rnd.uniform(hmin, hmax), seed=seed * 1000 + i, levels=levels,
-                     engine=engine, bark_image=bark_image)
+                     engine=engine, bark_image=bark_image, leaf_image=leaf_image)
         used = t.get("engine")
         made.append(t["tree"])
     return {"trees": made, "count": len(made), "engine": used}
@@ -2116,7 +2203,8 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
 def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -25.0, y_max: float = 45.0,
                   shore_y: float = 8.0, land_height: float = 0.5, bed_depth: float = -0.8,
                   far_shore_y: float = 0.0, far_land_height: float = 0.0, subdiv: int = 48, seed: int = 3,
-                  image_path: str = "", color: list[float] | None = None, tex_scale: float = 6.0) -> dict:
+                  image_path: str = "", color: list[float] | None = None, tex_scale: float = 6.0,
+                  mute: float = 0.0) -> dict:
     """Landmass mesh for a lakeside scene: flat land at land_height metres, a gentle 7m slope down to the
     water at shore_y, and a lake bed dipping to bed_depth past it, plus mild undulation. With
     far_shore_y > shore_y the land rises back out of the water there (the far bank of a lake; leave 0
@@ -2135,7 +2223,9 @@ def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -2
             z = land_height + 0.12 * math.sin(wx * 0.35 + seed) * math.sin(wy * 0.3 + seed)
         elif far_shore_y > shore_y and wy > far_shore_y:
             flh = far_land_height or land_height
-            z = min(flh, bed_depth + (wy - far_shore_y) * (flh - bed_depth) / 6.0)
+            t = min(1.0, (wy - far_shore_y) / 6.0)
+            t = t * t * (3.0 - 2.0 * t)  # smoothstep: a natural shoreline slope, not a wedge ramp
+            z = bed_depth + (flh - bed_depth) * t + 0.1 * math.sin(wx * 0.5 + seed) * t
         else:
             z = max(bed_depth, land_height - (wy - shore_y) * (land_height - bed_depth) / 7.0)
         v.co.z = z
@@ -2144,7 +2234,7 @@ def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -2
     for p in o.data.polygons:
         p.use_smooth = True
     mat = _tex_material(f"{name}_Mat", image_path or None, color or [0.16, 0.24, 0.09],
-                        roughness=0.95, tex_scale=tex_scale)
+                        roughness=0.95, tex_scale=tex_scale, mute=mute)
     o.data.materials.append(mat)
     _scene()["terrain_params"] = {"shore_y": shore_y, "land_height": land_height,
                                   "bed_depth": bed_depth, "far_shore_y": far_shore_y, "seed": seed,
@@ -2163,13 +2253,15 @@ def _ground_z(x: float, y: float) -> float:
         return land_h + 0.12 * math.sin(x * 0.35 + p["seed"]) * math.sin(y * 0.3 + p["seed"])
     if far > shore_y and y > far:
         flh = p.get("far_land_height") or land_h
-        return min(flh, bed + (y - far) * (flh - bed) / 6.0)
+        t = min(1.0, (y - far) / 6.0)
+        t = t * t * (3.0 - 2.0 * t)
+        return bed + (flh - bed) * t + 0.1 * math.sin(x * 0.5 + p["seed"]) * t
     return max(bed, land_h - (y - shore_y) * (land_h - bed) / 7.0)
 
 
 def build_path(name: str = "Path", points: list | None = None, width: float = 1.3, z: float = 0.53,
                color: list[float] | None = None, image_path: str = "", tex_scale: float = 30.0,
-               bump: float = 0.0) -> dict:
+               bump: float = 0.0, mute: float = 0.0) -> dict:
     """Dirt path: a flat ribbon mesh through the given [x, y] waypoints (metres) at height z, so the
     walking camera has a readable route from the far framing to the cottage door. image_path: optional
     tiling ground texture (gravel/dirt); otherwise a flat color. bump: noise-free image bump strength."""
@@ -2194,7 +2286,7 @@ def build_path(name: str = "Path", points: list | None = None, width: float = 1.
     o = bpy.data.objects.new(name, mesh)
     _scene().collection.objects.link(o)
     mesh.materials.append(_tex_material(f"{name}_Mat", image_path or None, color or [0.34, 0.26, 0.17],
-                                        roughness=1.0, tex_scale=tex_scale, bump=bump))
+                                        roughness=1.0, tex_scale=tex_scale, bump=bump, mute=mute))
     return _info(o)
 
 
