@@ -1393,6 +1393,89 @@ def render_animation(path: str, frame_start: int | None = None, frame_end: int |
     return {"rendered": path, "frames": sc.frame_end - sc.frame_start + 1, "fps": r.fps}
 
 
+# ----------------------------------------------------------------------------- photo to 2.5D scene
+
+def photo_to_scene(image_path: str, depth_path: str, name: str = "Photo", grid: int = 160,
+                   depth_scale: float = 0.28, plane_height: float = 2.0, margin: float = 1.12,
+                   lens: float = 50.0) -> dict:
+    """Turn a still photo + depth map (from the estimate_depth tool) into a parallax scene: a subdivided plane
+    textured with the photo, vertices pulled toward the camera by depth. Add camera_move/camera_orbit for a
+    cinematic fly-through. grid = mesh resolution across the width; margin enlarges the plane beyond the frame so
+    small camera moves never show the edges; depth_scale is relative to plane_height."""
+    import numpy as np
+    img = bpy.data.images.load(os.path.abspath(image_path))
+    dep = bpy.data.images.load(os.path.abspath(depth_path))
+    iw, ih = img.size
+    dw, dh = dep.size
+    aspect = iw / ih
+    dpix = np.array(dep.pixels[:], dtype=np.float32).reshape(dh, dw, 4)[::-1, :, 0]  # top-down, gray
+
+    W = grid
+    H = max(2, round(grid * ih / iw))
+    h = plane_height * margin
+    w = h * aspect
+    xs = np.linspace(-w / 2, w / 2, W + 1)
+    ys = np.linspace(-h / 2, h / 2, H + 1)
+    verts, uvs = [], []
+    for j, y in enumerate(ys):
+        # bilinear depth sample; Blender image rows are bottom-up, dpix was flipped to top-down
+        v = j / H
+        fy = (1 - v) * (dh - 1)
+        y0, y1 = int(fy), min(int(fy) + 1, dh - 1)
+        ty = fy - y0
+        for i, x in enumerate(xs):
+            u = i / W
+            fx = u * (dw - 1)
+            x0, x1 = int(fx), min(int(fx) + 1, dw - 1)
+            tx = fx - x0
+            d = (dpix[y0, x0] * (1 - tx) * (1 - ty) + dpix[y0, x1] * tx * (1 - ty) +
+                 dpix[y1, x0] * (1 - tx) * ty + dpix[y1, x1] * tx * ty)
+            verts.append((x, y, float(d) * depth_scale * plane_height))
+            uvs.append((u, v))
+    faces = []
+    for j in range(H):
+        for i in range(W):
+            a = j * (W + 1) + i
+            faces.append((a, a + 1, a + W + 2, a + W + 1))
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.update()
+    uv = me.uv_layers.new(name="UVMap")
+    for poly in me.polygons:
+        for li in poly.loop_indices:
+            uv.data[li].uv = uvs[me.loops[li].vertex_index]
+    o = bpy.data.objects.new(name, me)
+    _link(o)
+
+    mat = bpy.data.materials.new(name + "_Mat")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = img
+    nt.links.new(tex.outputs["Color"], em.inputs["Color"])
+    nt.links.new(em.outputs[0], out.inputs["Surface"])
+    me.materials.append(mat)
+
+    sc = _scene()
+    sc.render.resolution_x = round(480 * aspect)
+    sc.render.resolution_y = 480
+    cam = bpy.data.cameras.new(name + "_Cam")
+    cam.lens = lens
+    cam.sensor_width = 36.0
+    cam.sensor_fit = "VERTICAL" if aspect < 1 else "HORIZONTAL"
+    co = bpy.data.objects.new(name + "_Cam", cam)
+    d = plane_height * lens / 36.0
+    co.location = (0, 0, d)
+    _link(co)
+    sc.camera = co
+    return {"mesh": o.name, "camera": co.name, "vertices": len(verts), "faces": len(faces),
+            "camera_distance": round(d, 3), "plane": [round(w, 3), round(h, 3)],
+            "note": "camera fills the photo exactly; small camera_move / camera_orbit give parallax"}
+
+
 # ----------------------------------------------------------------------------- introspection and escape hatch
 
 def bpy_describe(path: str) -> dict:

@@ -15,6 +15,7 @@ except ImportError:  # mcp 1.x
 from .bridge import Bridge, BlenderError
 
 HANDLERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "handlers.py")
+HOST_HANDLERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host_handlers.py")
 _NS = {"list": list, "dict": dict, "str": str, "int": int, "float": float, "bool": bool, "Any": Any,
        "Optional": Optional, "None": None}
 SLOW = {"render_frame": 3600, "render_animation": 14400}
@@ -61,6 +62,13 @@ def make_server(bridge: Bridge | None = None):
         fn.__doc__ = spec["doc"]
         fn.__signature__ = sig
         fn.__annotations__ = {n: ann for n, ann, _ in spec["params"]}
+        mcp.tool()(fn)
+    # host-side tools run in this process, not in Blender
+    import importlib
+    host_mod = importlib.import_module(".host_handlers", __package__)
+    for spec in parse_handlers(HOST_HANDLERS):
+        fn = getattr(host_mod, spec["name"])
+        fn.__doc__ = spec["doc"]
         mcp.tool()(fn)
     mcp._bridge = bridge  # keep reference
     return mcp
