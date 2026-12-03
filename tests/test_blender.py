@@ -134,3 +134,40 @@ def test_introspection_and_escape_hatch(scene):
     with pytest.raises(Exception):
         b.call("get_object", {"name": "does-not-exist"})
     assert b.call("scene_info")["resolution"] == [270, 480]  # still alive after an error
+
+
+def test_terrain_end_y_bounds_lake(scene):
+    """orientation-x terrain with end_y: the lake must END in a rising far bank across +Y
+    (an unbounded lake renders as an endless channel with mountains rising out of the water),
+    while the water band before end_y stays at bed depth."""
+    b = scene
+    b.call("build_terrain", {"name": "T", "orientation": "x", "shore_y": -0.5, "far_shore_y": 22.0,
+                             "land_height": 0.4, "bed_depth": -0.6, "end_y": 28.0,
+                             "size_x": 80.0, "y_min": -20.0, "y_max": 70.0, "subdiv": 48})
+    res = b.call("exec_python", {"code": (
+        "o=bpy.data.objects['T']\n"
+        "bpy.context.view_layer.update()\n"  # matrix_world is stale in background mode until evaluated
+        "pts=[(o.matrix_world @ v.co) for v in o.data.vertices]\n"
+        "bank=[w.z for w in pts if 3.0<w.x<8.0 and w.y>50.0]\n"
+        "bed=[w.z for w in pts if 3.0<w.x<8.0 and 2.0<w.y<20.0]\n"
+        "result=(min(bank) if bank else -99, max(bed) if bed else 99)")})
+    z_bank_min, z_bed_max = res["result"]
+    assert z_bank_min > 0.0   # far bank rises out of the water past end_y
+    assert z_bed_max < 0.0    # water band before end_y stays a lake bed
+
+
+def test_mountains_hill_shape_shared_smooth_mesh(scene):
+    """shape="hill": rolling ridges are linked duplicates of ONE shared ico-sphere mesh
+    (no per-ridge bpy.ops call - that was the scatter perf hang) and smooth-shaded, so
+    distant forested ridges read soft instead of faceted pyramids."""
+    b = scene
+    r = b.call("build_mountains", {"name": "Hills", "y": 60.0, "span": 60.0, "count": 3, "rows": 2,
+                                   "shape": "hill", "height": [10.0, 14.0],
+                                   "color": [0.09, 0.15, 0.13], "haze": [0.30, 0.40, 0.38]})
+    assert r["count"] == 6
+    res = b.call("exec_python", {"code": (
+        "obs=[o for o in bpy.data.objects if o.name.startswith('Hills_r')]\n"
+        "meshes={o.data.name for o in obs}\n"
+        "smooth=all(all(p.use_smooth for p in o.data.polygons) for o in obs)\n"
+        "result=(len(meshes), smooth)")})
+    assert res["result"] == [1, True]
