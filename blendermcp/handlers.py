@@ -2383,7 +2383,8 @@ def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -2
                   shore_y: float = 8.0, land_height: float = 0.5, bed_depth: float = -0.8,
                   far_shore_y: float = 0.0, far_land_height: float = 0.0, subdiv: int = 48, seed: int = 3,
                   image_path: str = "", color: list[float] | None = None, tex_scale: float = 6.0,
-                  mute: float = 0.0, orientation: str = "y", tint: list[float] | None = None) -> dict:
+                  mute: float = 0.0, orientation: str = "y", tint: list[float] | None = None,
+                  end_y: float = 0.0) -> dict:
     """Landmass mesh for a lakeside scene: flat land at land_height metres, a gentle 7m slope down to the
     water at shore_y, and a lake bed dipping to bed_depth past it, plus mild undulation. With
     far_shore_y > shore_y the land rises back out of the water there (the far bank of a lake; leave 0
@@ -2411,6 +2412,10 @@ def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -2
             z = bed_depth + (flh - bed_depth) * t + 0.1 * math.sin(c * 0.5 + seed) * t
         else:
             z = max(bed_depth, land_height - (a - shore_y) * (land_height - bed_depth) / 7.0)
+        if end_y and wy > end_y:  # the lake ENDS here: a far bank across +Y, unioned with the rest
+            t = min(1.0, (wy - end_y) / 8.0)
+            t = t * t * (3.0 - 2.0 * t)
+            z = max(z, bed_depth + (land_height - bed_depth) * t)
         v.co.z = z
     o.scale = (size_x, span_y, 1.0)
     o.location = (0.0, (y_min + y_max) / 2.0, 0.0)
@@ -2422,7 +2427,7 @@ def build_terrain(name: str = "Terrain", size_x: float = 70.0, y_min: float = -2
     _scene()["terrain_params"] = {"shore_y": shore_y, "land_height": land_height,
                                   "bed_depth": bed_depth, "far_shore_y": far_shore_y, "seed": seed,
                                   "far_land_height": far_land_height, "orientation": orientation,
-                                  "size_x": size_x, "y_min": y_min, "y_max": y_max}
+                                  "size_x": size_x, "y_min": y_min, "y_max": y_max, "end_y": end_y}
     return _info(o)
 
 
@@ -2435,22 +2440,31 @@ def _ground_z(x: float, y: float) -> float:
     shore_y, land_h, bed, far = p["shore_y"], p["land_height"], p["bed_depth"], p["far_shore_y"]
     a, c = (x, y) if p.get("orientation") == "x" else (y, x)
     if a <= shore_y:
-        return land_h + 0.12 * math.sin(c * 0.35 + p["seed"]) * math.sin(a * 0.3 + p["seed"])
-    if far > shore_y and a > far:
+        z = land_h + 0.12 * math.sin(c * 0.35 + p["seed"]) * math.sin(a * 0.3 + p["seed"])
+    elif far > shore_y and a > far:
         flh = p.get("far_land_height") or land_h
         t = min(1.0, (a - far) / 6.0)
         t = t * t * (3.0 - 2.0 * t)
-        return bed + (flh - bed) * t + 0.1 * math.sin(c * 0.5 + p["seed"]) * t
-    return max(bed, land_h - (a - shore_y) * (land_h - bed) / 7.0)
+        z = bed + (flh - bed) * t + 0.1 * math.sin(c * 0.5 + p["seed"]) * t
+    else:
+        z = max(bed, land_h - (a - shore_y) * (land_h - bed) / 7.0)
+    end_y = p.get("end_y") or 0.0
+    if end_y and y > end_y:  # the lake ENDS here: a far bank across +Y, unioned with the shore model
+        t = min(1.0, (y - end_y) / 8.0)
+        t = t * t * (3.0 - 2.0 * t)
+        z = max(z, bed + (land_h - bed) * t)
+    return z
 
 
-def build_path(name: str = "Path", points: list | None = None, width: float = 1.3, z: float = 0.53,
+def build_path(name: str = "Path", points: list | None = None, width: float = 1.3, z: float | None = None,
                color: list[float] | None = None, image_path: str = "", tex_scale: float = 30.0,
                bump: float = 0.0, mute: float = 0.0, tint: list[float] | None = None) -> dict:
-    """Dirt path: a flat ribbon mesh through the given [x, y] waypoints (metres) at height z, so the
-    walking camera has a readable route from the far framing to the cottage door. image_path: optional
+    """Dirt path: a flat ribbon mesh through the given [x, y] waypoints (metres). z: constant height;
+    leave it None to CONFORM to the terrain (each waypoint at ground height + 3cm) - a constant z
+    floats over dips and sinks into bumps on undulating ground. image_path: optional
     tiling ground texture (gravel/dirt); otherwise a flat color. bump: noise-free image bump strength."""
     pts = points or [[0.5, -14], [0.2, -8], [0.5, -2.5]]
+    zs = [_ground_z(x, y) + 0.03 if z is None else z for x, y in pts]
     verts, faces = [], []
     for i, (x, y) in enumerate(pts):
         if i == 0:
@@ -2461,7 +2475,7 @@ def build_path(name: str = "Path", points: list | None = None, width: float = 1.
             dx, dy = pts[i + 1][0] - pts[i - 1][0], pts[i + 1][1] - pts[i - 1][1]
         n = math.hypot(dx, dy) or 1.0
         nx, ny = -dy / n * width / 2, dx / n * width / 2
-        verts += [(x - nx, y - ny, z), (x + nx, y + ny, z)]
+        verts += [(x - nx, y - ny, zs[i]), (x + nx, y + ny, zs[i])]
         if i:
             k = i * 2
             faces.append((k - 2, k - 1, k + 1, k))
@@ -2511,21 +2525,28 @@ def _ridge_material(name, rc):
 def build_mountains(name: str = "Mountains", y: float = 48.0, span: float = 90.0, count: int = 6,
                     height: list[float] | None = None, seed: int = 5,
                     color: list[float] | None = None, rows: int = 1,
-                    front_clear_y: float | None = None) -> dict:
+                    front_clear_y: float | None = None,
+                    haze: list[float] | None = None, shape: str = "cone") -> dict:
     """Low-poly mountain backdrop: `count` overlapping cones along the line y=`y`, x spread over `span`
     metres. rows > 1 adds depth layers behind the first, each hazier and a little lower, so the horizon
-    reads as receding ridges instead of one row of triangles. Desaturated blue-grey reads as atmospheric
-    haze against the HDRI sky. front_clear_y: if set, every cone's radius is clamped so its near edge
-    stays behind this y - prevents wide ridges from reaching in front of the shoreline as smooth grey
-    wedges. Cheap to render; meant for the far background, not close-ups."""
+    reads as receding ridges instead of one row of triangles. front_clear_y: if set, every cone's radius
+    is clamped so its near edge stays behind this y - prevents wide ridges from reaching in front of the
+    shoreline as smooth grey wedges. haze: the colour successive rows fade TOWARD (default a neutral
+    blue-grey sky haze). Set it to a hazy blue-green like [0.22, 0.30, 0.28] for forested ridges -
+    the neutral default washes green ridges out to bare grey paper. shape: "cone" (pointed alpine
+    peaks) or "hill" (rounded rolling ridges from a shared subdivided ico-sphere mesh, each linked
+    dup jittered and non-uniformly scaled) - forested ranges read as rolling hills, not pyramids,
+    and a clean cone silhouette is a cartoon tell at any palette. Cheap; far background only."""
+    assert shape in ("cone", "hill"), "shape must be cone or hill"
     import random
     hmin, hmax = (height or [6.0, 14.0])
     base = color or [0.36, 0.42, 0.50]
+    hz = haze or [0.62, 0.68, 0.76]
     rnd = random.Random(seed)
     made = []
     for row in range(max(1, rows)):
         fade = row * 0.35
-        rc = [c + (0.66 - c) * min(fade, 0.7) for c in base]
+        rc = [c + (hz[i] - c) * min(fade, 0.75) for i, c in enumerate(base)]
         mat = _ridge_material(f"{name}_Mat{row}", rc)
         yy = y + row * 9.0
         for i in range(count):
@@ -2535,10 +2556,19 @@ def build_mountains(name: str = "Mountains", y: float = 48.0, span: float = 90.0
             r = span / count * rnd.uniform(1.2, 1.8)
             if front_clear_y is not None:
                 r = max(3.0, min(r, yy - front_clear_y))
-            bpy.ops.mesh.primitive_cone_add(vertices=rnd.choice((5, 6, 7, 8)), radius1=r, radius2=0,
-                                            depth=h, location=(x, yy + rnd.uniform(-4, 4), h / 2 - 0.5))
-            o = bpy.context.active_object
-            o.name = f"{name}_r{row}_{i:02d}"
+            if shape == "hill":  # rounded rolling ridge: shared ico mesh, linked dup, jittered scale
+                me = _prim_mesh_once("ico", f"{name}_HillMesh", subdivisions=3)
+                o = bpy.data.objects.new(f"{name}_r{row}_{i:02d}", me)
+                _scene().collection.objects.link(o)
+                o.location = (x, yy + rnd.uniform(-4, 4), h * 0.35 - 0.5)
+                o.scale = (r, r * rnd.uniform(0.7, 1.0), h * 0.65)
+            else:
+                bpy.ops.mesh.primitive_cone_add(vertices=rnd.choice((5, 6, 7, 8)), radius1=r, radius2=0,
+                                                depth=h, location=(x, yy + rnd.uniform(-4, 4), h / 2 - 0.5))
+                o = bpy.context.active_object
+                o.name = f"{name}_r{row}_{i:02d}"
+            for p in o.data.polygons:  # smooth shading: distant ridges read soft, not faceted pyramids
+                p.use_smooth = True
             o.data.materials.append(mat)
             made.append(o.name)
     return {"mountains": made, "count": len(made)}

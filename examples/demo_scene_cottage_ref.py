@@ -35,30 +35,31 @@ def build(b: Bridge) -> str:
     b.call("set_hdri_world", {"image_path": os.path.join(ASSETS, "sky_partly_cloudy_1k.hdr"),
                               "strength": 1.1})
     # meadow with the lake at +X (beside the cottage), far bank rising at x=30 for the far treeline
-    b.call("build_terrain", {"shore_y": 4.0, "orientation": "x", "size_x": 80.0,
+    b.call("build_terrain", {"shore_y": -0.5, "orientation": "x", "size_x": 80.0,
                              "y_min": -30.0, "y_max": 60.0, "land_height": 0.4, "bed_depth": -0.6,
-                             "far_shore_y": 30.0, "far_land_height": 0.7,
+                             "far_shore_y": 22.0, "far_land_height": 0.6,
                              "image_path": os.path.join(ASSETS, "leafy_grass_diff_1k.jpg"),
-                             "tex_scale": 10.0, "subdiv": 96, "mute": 0.15, "tint": [0.55, 0.72, 0.42]})
-    b.call("build_water", {"location": [23, 15, 0.12], "size": 45.0,
-                           "color": [0.008, 0.016, 0.02], "roughness": 0.03, "wave": 0.06})
-    b.call("build_path", {"points": [[0.8, -16], [0.2, -11], [-0.6, -7], [-2.0, -4.2], [-3.0, -2.8]],
-                          "width": 0.8, "z": 0.46, "color": [0.33, 0.32, 0.29], "bump": 0.5})
-    b.call("build_cottage", {"location": [-4.5, -2.0, 0.42], "rotation_deg": -20.0,
+                             "tex_scale": 10.0, "subdiv": 96, "mute": 0.40, "tint": [0.38, 0.58, 0.27], "end_y": 28.0})
+    b.call("build_water", {"location": [10, 0, 0.12], "size": 60.0,
+                           "color": [0.01, 0.03, 0.025], "roughness": 0.15, "wave": 0.08})
+    b.call("build_path", {"points": [[-0.7, -16], [-1.3, -11], [-2.1, -7], [-3.0, -4.2], [-3.6, -2.8]],
+                          "width": 0.55, "color": [0.36, 0.35, 0.32], "bump": 0.6, "tex_scale": 1.2, "mute": 0.45,
+                          "image_path": os.path.join(ASSETS, "rocky_terrain_02_diff_1k.jpg")})
+    b.call("build_cottage", {"location": [-4.5, -2.0, 0.42], "rotation_deg": 55.0,
                              "stone_image": os.path.join(ASSETS, "old_stone_wall_diff_1k.jpg"),
                              "roof_image": os.path.join(ASSETS, "clay_roof_tiles_02_diff_1k.jpg")})
     bark = os.path.join(ASSETS, "bark_brown_02_diff_1k.jpg")
     leaf = os.path.join(ASSETS, "leaf_sprite.png")
     # dense deciduous forest band behind the cottage (middle ground)
-    t1 = b.call("scatter_trees", {"name": "Forest", "region": [-14, 2, 3, 18], "count": 22,
+    t1 = b.call("scatter_trees", {"name": "Forest", "region": [-14, 2, -1.5, 18], "count": 20,
                                   "seed": 41, "engine": "mtree", "bark_image": bark,
                                   "leaf_image": leaf, "max_blobs": 170, "height": [5.0, 9.0],
                                   "avoid": [[-4.5, -2.0, 3.5]]})
     print("Forest engine:", t1.get("engine"), t1.get("note", ""))
     # far treeline across the lake (right background), standing on the far bank
-    t2 = b.call("scatter_trees", {"name": "FarForest", "region": [31, 2, 39, 20], "count": 10,
+    t2 = b.call("scatter_trees", {"name": "FarForest", "region": [22, -6, 34, 26], "count": 40,
                                   "seed": 42, "engine": "mtree", "bark_image": bark,
-                                  "canopy_detail": "solid", "max_blobs": 150, "height": [4.0, 7.0]})
+                                  "canopy_detail": "solid", "max_blobs": 150, "height": [8.0, 11.0]})
     print("FarForest engine:", t2.get("engine"), t2.get("note", ""))
     # trees framing the left edge, near enough for alpha leaf-cards
     t3 = b.call("scatter_trees", {"name": "EdgeTrees", "region": [-16, -6, -8, 4], "count": 4,
@@ -66,19 +67,23 @@ def build(b: Bridge) -> str:
                                   "leaf_image": leaf, "max_blobs": 120, "height": [6.0, 9.0],
                                   "avoid": [[-4.5, -2.0, 4.0]]})
     print("EdgeTrees engine:", t3.get("engine"), t3.get("note", ""))
+    t4 = b.call("scatter_trees", {"name": "LakeEndForest", "region": [-15, 30, 20, 42], "count": 20,
+                                  "seed": 45, "engine": "mtree", "bark_image": bark,
+                                  "canopy_detail": "solid", "max_blobs": 150, "height": [6.0, 10.0]})
+    print("LakeEndForest engine:", t4.get("engine"), t4.get("note", ""))
     b.call("scatter_reeds", {"name": "Reeds", "shore": "near", "count": 25, "seed": 9,
                              "color": [0.20, 0.32, 0.10], "height": [0.5, 1.0]})
-    b.call("scatter_flowers", {"name": "FlowersL", "region": [-8, -14, -2.0, 0], "count": 60, "seed": 12})
-    b.call("scatter_flowers", {"name": "FlowersR", "region": [1.2, -14, 3.5, 0], "count": 35, "seed": 13})
+    b.call("scatter_flowers", {"name": "FlowersL", "region": [-8, -14, -1.6, 0], "count": 90, "seed": 12})
     # layered green forested ridges
-    b.call("build_mountains", {"y": 45.0, "span": 120.0, "count": 7, "seed": 8, "rows": 3,
-                               "front_clear_y": 34.0,
-                               "height": [12.0, 22.0], "color": [0.10, 0.20, 0.10]})
+    b.call("build_mountains", {"y": 95.0, "span": 240.0, "count": 12, "seed": 8, "rows": 3,
+                               "front_clear_y": 55.0,
+                               "height": [18.0, 26.0], "color": [0.09, 0.15, 0.13],
+                               "haze": [0.30, 0.40, 0.38], "shape": "hill"})
     cam = b.call("add_camera", {"name": "Cam", "lens": 28.0})
     name = cam.get("camera", cam.get("name", "Cam"))
     b.call("set_active_camera", {"name": name})
-    b.call("set_transform", {"name": name, "location": [1.2, -19.0, 1.6],
-                             "rotation_deg": [87, 0, 9]})
+    b.call("set_transform", {"name": name, "location": [-0.2, -19.0, 1.65],
+                             "rotation_deg": [86, 0, -4]})
     b.call("exec_python", {"code": """
 import bpy
 cam = bpy.data.objects['%s'].data
