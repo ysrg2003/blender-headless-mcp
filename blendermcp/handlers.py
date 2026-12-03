@@ -2420,6 +2420,71 @@ def scatter_reeds(name: str = "Reeds", shore: str = "both", count: int = 24, see
     return {"reeds": made, "count": len(made)}
 
 
+def scatter_grass(name: str = "Grass", region: list[float] | None = None, count: int = 4000,
+                  seed: int = 1, height: list | None = None, color: list[float] | None = None,
+                  color2: list[float] | None = None, blades: int = 6, width: float = 0.012,
+                  waterline: float | None = None, avoid: list | None = None) -> dict:
+    """Wild meadow grass: `count` tufts of `blades` tapered, randomly bent blade quads, all baked into
+    ONE combined mesh (no per-tuft objects - thousands of scene objects are what blew the 2-minute
+    shell cap). Conforms to build_terrain's surface via _ground_z; tufts below `waterline` are skipped
+    (no grass growing out of the lake), and `avoid` circles ([x, y, r]) keep it off paths/buildings -
+    grass poking THROUGH a gravel path is an instant CG tell. The colour ramp between `color` and
+    `color2` (large-scale noise) breaks the flat-lawn read; region: [xmin, ymin, xmax, ymax]."""
+    import random
+    rnd = random.Random(seed)
+    xmin, ymin, xmax, ymax = region or [-8, -14, 8, 4]
+    hmin, hmax = height or [0.15, 0.40]
+    avoid = avoid or []
+    verts, faces = [], []
+    placed = 0
+    tries = 0
+    while placed < count and tries < count * 4:
+        tries += 1
+        x = rnd.uniform(xmin, xmax)
+        y = rnd.uniform(ymin, ymax)
+        if any((x - ax) ** 2 + (y - ay) ** 2 < ar * ar for ax, ay, ar in avoid):
+            continue
+        z = _ground_z(x, y)
+        if waterline is not None and z < waterline:
+            continue
+        th = rnd.uniform(hmin, hmax)
+        for bl in range(blades):
+            ang = rnd.uniform(0, 6.283)
+            bx, by = x + rnd.uniform(-0.05, 0.05), y + rnd.uniform(-0.05, 0.05)
+            dx, dy = math.cos(ang) * width / 2, math.sin(ang) * width / 2
+            bend = rnd.uniform(0.05, 0.30) * th  # blades lean over: straight spikes read synthetic
+            bxv, byv = math.cos(ang) * bend, math.sin(ang) * bend
+            hh = th * rnd.uniform(0.7, 1.15)
+            k = len(verts)
+            verts += [(bx - dx, by - dy, z), (bx + dx, by + dy, z),
+                      (bx + bxv + dx * 0.25, by + byv + dy * 0.25, z + hh),
+                      (bx + bxv - dx * 0.25, by + byv - dy * 0.25, z + hh)]
+            faces.append((k, k + 1, k + 2, k + 3))
+        placed += 1
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.update()
+    o = bpy.data.objects.new(name, me)
+    _scene().collection.objects.link(o)
+    c1 = (color or [0.16, 0.30, 0.08])[:3]
+    c2 = (color2 or [0.30, 0.45, 0.14])[:3]
+    mat = _tex_material(f"{name}_Mat", None, c1, roughness=0.95)
+    nt = mat.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    noise = nt.nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = 8.0  # ~2m colour patches, not one meadow-wide wash
+    noise.inputs["Detail"].default_value = 2.0
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (*c1, 1.0)
+    ramp.color_ramp.elements[1].color = (*c2, 1.0)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    nt.links.new(tc.outputs["Generated"], noise.inputs["Vector"])
+    nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    me.materials.append(mat)
+    return {"object": o.name, "tufts": placed, "blades": placed * blades, "faces": len(faces)}
+
+
 def scatter_flowers(name: str = "Flowers", region: list[float] | None = None, count: int = 60,
                     seed: int = 7, color: list[float] | None = None, height: list | None = None) -> dict:
     """Wildflower scatter for meadows: small pale umbel heads on thin dark stems, placed on the terrain

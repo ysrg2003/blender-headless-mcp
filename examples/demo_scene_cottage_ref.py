@@ -43,7 +43,7 @@ def build(b: Bridge) -> str:
     b.call("build_water", {"location": [10, 0, 0.12], "size": 60.0,
                            "color": [0.01, 0.03, 0.025], "roughness": 0.15, "wave": 0.08})
     b.call("build_path", {"points": [[-0.7, -16], [-1.3, -11], [-2.1, -7], [-3.0, -4.2], [-3.6, -2.8]],
-                          "width": 0.55, "color": [0.36, 0.35, 0.32], "bump": 0.6, "tex_scale": 1.2, "mute": 0.45,
+                          "width": 0.8, "color": [0.60, 0.57, 0.52], "bump": 0.6, "tex_scale": 1.2, "mute": 0.75,
                           "image_path": os.path.join(ASSETS, "rocky_terrain_02_diff_1k.jpg")})
     b.call("build_cottage", {"location": [-4.5, -2.0, 0.42], "rotation_deg": 55.0,
                              "stone_image": os.path.join(ASSETS, "old_stone_wall_diff_1k.jpg"),
@@ -73,6 +73,27 @@ def build(b: Bridge) -> str:
     print("LakeEndForest engine:", t4.get("engine"), t4.get("note", ""))
     b.call("scatter_reeds", {"name": "Reeds", "shore": "near", "count": 25, "seed": 9,
                              "color": [0.20, 0.32, 0.10], "height": [0.5, 1.0]})
+    # keep grass off the path: avoid circles interpolated along the polyline every 0.7m -
+    # waypoint-only circles leave gaps where blades grow straight across the gravel
+    path_pts = [[-0.7, -16], [-1.3, -11], [-2.1, -7], [-3.0, -4.2], [-3.6, -2.8]]
+    path_avoid = []
+    for i in range(len(path_pts) - 1):
+        (x0, y0), (x1, y1) = path_pts[i], path_pts[i + 1]
+        seg = max(1, int(((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5 / 0.7))
+        for s in range(seg):
+            t = s / seg
+            path_avoid.append([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, 0.75])
+    g = b.call("scatter_grass", {"name": "MeadowNear", "region": [-9, -18, -0.55, 2], "count": 13000,
+                                 "seed": 21, "height": [0.07, 0.22], "waterline": 0.15,
+                                 "avoid": path_avoid + [[-4.5, -2.0, 2.2]]})
+    print("MeadowNear:", g.get("tufts"), "tufts")
+    g3 = b.call("scatter_grass", {"name": "ShoreGrass", "region": [-0.5, -18, 2.2, 0], "count": 3500,
+                                  "seed": 23, "height": [0.06, 0.18], "waterline": 0.20})
+    print("ShoreGrass:", g3.get("tufts"), "tufts")
+    g2 = b.call("scatter_grass", {"name": "MeadowFar", "region": [-13, 2, -0.7, 27], "count": 5000,
+                                  "seed": 22, "height": [0.08, 0.22], "waterline": 0.15,
+                                  "avoid": [[-4.5, -2.0, 3.2]]})
+    print("MeadowFar:", g2.get("tufts"), "tufts")
     b.call("scatter_flowers", {"name": "FlowersL", "region": [-8, -14, -1.6, 0], "count": 90, "seed": 12})
     # layered green forested ridges
     b.call("build_mountains", {"y": 95.0, "span": 240.0, "count": 12, "seed": 8, "rows": 3,
