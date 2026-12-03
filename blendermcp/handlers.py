@@ -1458,6 +1458,80 @@ def render_settings(engine: str = "CYCLES", samples: int = 32, denoise: bool = T
     return {"engine": sc.render.engine, "samples": samples}
 
 
+def set_atmosphere(mode: str = "mist", color: list[float] | None = None, start: float = 25.0,
+                   depth: float = 90.0, mix: float = 1.0, density: float = 0.0015) -> dict:
+    """Aerial perspective: distant objects fade toward a haze colour - the single biggest cinematic cue
+    a flat CG landscape misses. mode "mist": the render's Mist pass mixed toward `color` in the
+    compositor - free at render time, haze grows with TRUE camera distance (start/depth in metres from
+    the camera; objects past start+depth are fully hazed at mix=1). mode "volume": a Principled Volume
+    cube around the scene at `density` - real volumetric light shafts, but noisy/expensive on CPU
+    (raise samples). Call AFTER render_settings; renders go through the compositor from then on."""
+    sc = _scene()
+    hz = (color or [0.30, 0.40, 0.50])[:3]
+    if mode == "volume":
+        me = bpy.data.meshes.get("AtmosphereCubeMesh")
+        if me is None:
+            bpy.ops.mesh.primitive_cube_add(size=2.0)
+            me = bpy.context.active_object.data
+            me.name = "AtmosphereCubeMesh"
+            bpy.data.objects.remove(bpy.context.active_object, do_unlink=True)
+        o = bpy.data.objects.get("Atmosphere") or bpy.data.objects.new("Atmosphere", me)
+        if o.name not in _scene().collection.objects:
+            _scene().collection.objects.link(o)
+        cam = sc.camera
+        cx, cy = (cam.location.x, cam.location.y) if cam else (0.0, 0.0)
+        o.location = (cx, cy + 60.0, 30.0)
+        o.scale = (250.0, 250.0, 80.0)
+        m = bpy.data.materials.get("Atmosphere_Mat") or bpy.data.materials.new("Atmosphere_Mat")
+        m.use_nodes = True
+        nt = m.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        vol = nt.nodes.new("ShaderNodeVolumePrincipled")
+        vol.inputs["Density"].default_value = density
+        vol.inputs["Color"].default_value = (*hz, 1.0)
+        vol.inputs["Anisotropy"].default_value = 0.3
+        nt.links.new(vol.outputs["Volume"], out.inputs["Volume"])
+        me.materials.clear()
+        me.materials.append(m)
+        return {"mode": "volume", "density": density}
+    # mist: real per-pixel camera distance, composited toward the haze colour
+    w = sc.world
+    if w is None:
+        raise ValueError("set_atmosphere: the scene needs a world (add_sky first)")
+    w.mist_settings.use_mist = True
+    w.mist_settings.start = start
+    w.mist_settings.depth = depth
+    if sc.camera:
+        sc.camera.data.show_mist = True
+    for vl in sc.view_layers:
+        vl.use_pass_mist = True
+    # Blender 5.x: the scene compositor is a compositing_node_group with interface sockets
+    ng = sc.compositing_node_group
+    if ng is None:
+        ng = bpy.data.node_groups.new("AtmosphereCompositor", "CompositorNodeTree")
+        ng.interface.new_socket(name="Image", in_out="INPUT", socket_type="NodeSocketColor")
+        ng.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+        sc.compositing_node_group = ng
+    nt = ng
+    nt.nodes.clear()
+    rl = nt.nodes.new("CompositorNodeRLayers")
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position = 0.15
+    ramp.color_ramp.elements[1].position = 0.85
+    mx = nt.nodes.new("ShaderNodeMixRGB")
+    mx.blend_type = "MIX"
+    mx.inputs[2].default_value = (*hz, 1.0)
+    out = nt.nodes.new("NodeGroupOutput")
+    nt.links.new(rl.outputs["Mist"], ramp.inputs[0])
+    nt.links.new(ramp.outputs[0], mx.inputs[0])
+    nt.links.new(rl.outputs["Image"], mx.inputs[1])
+    nt.links.new(mx.outputs[0], out.inputs["Image"])
+    if mix < 1.0:  # cap the haze strength: distant detail never fully dissolves
+        ramp.color_ramp.elements[1].color = (mix, mix, mix, 1.0)
+    return {"mode": "mist", "start": start, "depth": depth, "mix": mix}
+
+
 def render_frame(path: str, frame: int | None = None, engine: str | None = None, samples: int | None = None) -> dict:
     """Render one still image (png, or jpg by extension). path: output file. frame: scene frame to render
     (omit = current). engine/samples: override for this render. HEADLESS ENGINE RULE: only CYCLES (CPU) is safe without a GPU -
@@ -1962,7 +2036,7 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         rz = max(span_z * 0.30, 0.3)  # crown minimums scale with height: no lollipop puffs on poles
         while len(anchors) < max_blobs:
             u = rnd.uniform(0.0, 6.283)
-            vv = rnd.uniform(-0.35, 1.0)  # bias the crown top, sparse skirt below centre
+            vv = rnd.uniform(-0.60, 1.0)  # bias the crown top, but the skirt reaches down the trunk
             s2 = math.sqrt(max(0.0, 1.0 - vv * vv))
             rr = rnd.uniform(0.55, 0.95)
             anchors.append(Vector((cx + rx * rr * s2 * math.cos(u),
@@ -2005,8 +2079,8 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         bsdf = nt.nodes.get("Principled BSDF")
         oi = nt.nodes.new("ShaderNodeObjectInfo")
         ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].color = (0.010, 0.028, 0.010, 1.0)
-        ramp.color_ramp.elements[1].color = (0.040, 0.070, 0.026, 1.0)
+        ramp.color_ramp.elements[0].color = (0.008, 0.022, 0.008, 1.0)
+        ramp.color_ramp.elements[1].color = (0.055, 0.095, 0.035, 1.0)
         nt.links.new(oi.outputs["Random"], ramp.inputs["Fac"])
         nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
     ico = _prim_mesh_once("ico", "CanopyBlobMesh", subdivisions=2)
@@ -2014,8 +2088,10 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         p.use_smooth = True
     if not ico.materials:
         ico.materials.append(foliage)
-    for i, a in enumerate(anchors[:40]):  # enough small blobs to merge into one crown mass at range
-        r = rnd.uniform(0.5, 0.85) * spread
+    for i, a in enumerate(anchors):  # caller-sized: dense enough that blobs merge into one crown mass
+        if i % 5 == 4:  # every 5th blob fills the crown INTERIOR, the rest skin the shell - a shell-only
+            a = a.lerp(Vector((cx, cy, cz)), 0.45)  # crown has see-through gaps that read as lollipop
+        r = rnd.uniform(0.65, 1.05) * spread * 0.95  # overlap: neighbours merge, no polka-dot crown
         b = bpy.data.objects.new(f"{name}_Canopy{i}", ico)
         _scene().collection.objects.link(b)
         b.location = (a.x, a.y, a.z + r * 0.25)

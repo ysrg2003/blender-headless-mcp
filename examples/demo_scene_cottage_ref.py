@@ -59,7 +59,7 @@ def build(b: Bridge) -> str:
     # far treeline across the lake (right background), standing on the far bank
     t2 = b.call("scatter_trees", {"name": "FarForest", "region": [22, -6, 34, 26], "count": 40,
                                   "seed": 42, "engine": "mtree", "bark_image": bark,
-                                  "canopy_detail": "solid", "max_blobs": 150, "height": [8.0, 11.0]})
+                                  "canopy_detail": "solid", "max_blobs": 90, "height": [8.0, 11.0]})
     print("FarForest engine:", t2.get("engine"), t2.get("note", ""))
     # trees framing the left edge, near enough for alpha leaf-cards
     t3 = b.call("scatter_trees", {"name": "EdgeTrees", "region": [-16, -6, -8, 4], "count": 4,
@@ -69,7 +69,7 @@ def build(b: Bridge) -> str:
     print("EdgeTrees engine:", t3.get("engine"), t3.get("note", ""))
     t4 = b.call("scatter_trees", {"name": "LakeEndForest", "region": [-15, 30, 20, 42], "count": 20,
                                   "seed": 45, "engine": "mtree", "bark_image": bark,
-                                  "canopy_detail": "solid", "max_blobs": 150, "height": [6.0, 10.0]})
+                                  "canopy_detail": "solid", "max_blobs": 80, "height": [6.0, 10.0]})
     print("LakeEndForest engine:", t4.get("engine"), t4.get("note", ""))
     b.call("scatter_reeds", {"name": "Reeds", "shore": "near", "count": 25, "seed": 9,
                              "color": [0.20, 0.32, 0.10], "height": [0.5, 1.0]})
@@ -84,12 +84,15 @@ def build(b: Bridge) -> str:
     b.call("set_active_camera", {"name": name})
     b.call("set_transform", {"name": name, "location": [-0.2, -19.0, 1.65],
                              "rotation_deg": [86, 0, -4]})
+    b.call("add_light", {"name": "Sun", "type": "SUN", "energy": 0.9,
+                         "color": [1.0, 0.96, 0.88], "rotation_deg": [42, 6, 35]})
+    b.call("set_atmosphere", {"mode": "volume", "color": [0.35, 0.45, 0.55], "density": 0.002})
     b.call("exec_python", {"code": """
 import bpy
 cam = bpy.data.objects['%s'].data
 cam.dof.use_dof = True
 cam.dof.focus_distance = 14.0
-cam.dof.aperture_fstop = 8.0
+cam.dof.aperture_fstop = 5.6
 sc = bpy.context.scene
 try:
     sc.view_settings.look = 'AgX - Medium High Contrast'
