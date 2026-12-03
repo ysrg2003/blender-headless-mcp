@@ -2346,7 +2346,8 @@ def _retexture_mtree(tpl, name: str, bark_image: str) -> None:
 def scatter_trees(name: str = "Trees", region: list[float] | None = None, count: int = 12, seed: int = 1,
                   preset: str = "", height: list[float] | None = None, avoid: list | None = None,
                   levels: int = 3, engine: str = "auto", bark_image: str = "",
-                  leaf_image: str = "", max_blobs: int = 90, canopy_detail: str = "cards") -> dict:
+                  leaf_image: str = "", max_blobs: int = 90, canopy_detail: str = "cards",
+                  leaf_color: list[float] | None = None) -> dict:
     """Scatter `count` procedural trees (see add_tree) randomly over region [xmin, ymin, xmax, ymax]
     (metres). avoid: list of [x, y, radius] circles to keep clear (buildings, paths). seed makes the
     layout reproducible. height: [min, max] metres. engine: same chain as add_tree; when the mtree engine
@@ -2396,6 +2397,7 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
                                leaf_tpl=None if solid else leaf_tpl,
                                leaf_image="" if solid else leaf_image,
                                cards_image=leaf_image if solid else "",
+                               leaf_color=leaf_color,
                                tip_share=0.22 if solid else 0.5)
                 jitter = rnd.uniform(0.85, 1.15)
                 h = rnd.uniform(hmin, hmax)
