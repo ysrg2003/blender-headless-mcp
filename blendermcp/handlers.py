@@ -2008,7 +2008,7 @@ def _unit_quad_mesh(name):
 
 
 def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, leaf_color=None,
-                   leaf_tpl=None, leaf_image: str = ""):
+                   leaf_tpl=None, leaf_image: str = "", cards_image: str = ""):
     """Procedural canopy on a bare branchy trunk: anchors are a seeded random subset of upper-branch
     verts (clusters land where branch verts concentrate - the tips). Foliage per anchor, parented to
     `parent` (mesh space = parent-local space): alpha leaf-cards when leaf_image is given (a leaf-cluster
@@ -2021,21 +2021,24 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         return []
     zs = [v.z for v in verts]
     zmin, zmax = min(zs), max(zs)
-    thr = zmin + (zmax - zmin) * 0.30  # start low: a canopy that begins at 45% leaves a bare pole
-    spread = (zmax - zmin) * 0.16
+    thr = zmin + (zmax - zmin) * 0.25  # start low: a canopy that begins high leaves a bare pole
     cands = [v for v in verts if v.z > thr]
+    span_z = zmax - zmin
+    cx = sum(v.x for v in cands) / len(cands) if cands else 0.0
+    cy = sum(v.y for v in cands) / len(cands) if cands else 0.0
+    # crown minimums follow real proportions: a mature crown is ~40% as WIDE as the tree is tall -
+    # a narrow crown on a tall trunk is the lollipop tell no amount of blob overlap can hide
+    rx = max(max((abs(v.x - cx) for v in cands), default=0.0), span_z * 0.38, 0.4)
+    ry = max(max((abs(v.y - cy) for v in cands), default=0.0), span_z * 0.38, 0.4)
+    rz = max(span_z * 0.30, 0.3)
+    crown_r = (rx + ry) * 0.5
+    spread = crown_r * 0.45  # foliage unit scales with the CROWN, not the bare tree height
     cands.sort(key=lambda v: -(v.x * v.x + v.y * v.y))  # crown rim first: kills the bare-pole look
     outer = cands[: max(max_blobs * 2, len(cands) // 3)]
     rnd.shuffle(outer)
     anchors = outer[: max_blobs // 2]  # half from real branch tips: the crown follows the skeleton
     if cands:  # other half fills the crown ellipsoid shell: no bare pole, no gaps between puffs
-        cx = sum(v.x for v in cands) / len(cands)
-        cy = sum(v.y for v in cands) / len(cands)
-        cz = zmin + (zmax - zmin) * 0.60
-        span_z = zmax - zmin
-        rx = max(max((abs(v.x - cx) for v in cands), default=0.0), span_z * 0.20, 0.4)
-        ry = max(max((abs(v.y - cy) for v in cands), default=0.0), span_z * 0.20, 0.4)
-        rz = max(span_z * 0.30, 0.3)  # crown minimums scale with height: no lollipop puffs on poles
+        cz = zmin + span_z * 0.60
         while len(anchors) < max_blobs:
             u = rnd.uniform(0.0, 6.283)
             vv = rnd.uniform(-0.60, 1.0)  # bias the crown top, but the skirt reaches down the trunk
@@ -2054,7 +2057,7 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
             d.parent = parent
             d.location = (a.x, a.y, a.z)
             d.rotation_euler = (rnd.uniform(0, 6.283), rnd.uniform(0, 6.283), rnd.uniform(0, 6.283))
-            s = (zmax - zmin) * rnd.uniform(0.13, 0.21)  # large enough that neighbouring cards merge
+            s = crown_r * rnd.uniform(0.30, 0.48)  # large enough that neighbouring cards merge
             d.scale = (s, s, s)
             if len(d.data.materials) == 0 and len(d.data.polygons) > 0:
                 d.data.materials.append(mat)
@@ -2081,19 +2084,26 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         bsdf = nt.nodes.get("Principled BSDF")
         oi = nt.nodes.new("ShaderNodeObjectInfo")
         ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].color = (0.008, 0.022, 0.008, 1.0)
-        ramp.color_ramp.elements[1].color = (0.055, 0.095, 0.035, 1.0)
+        ramp.color_ramp.elements[0].color = (0.018, 0.042, 0.015, 1.0)  # narrow band: strong per-blob
+        ramp.color_ramp.elements[1].color = (0.048, 0.085, 0.032, 1.0)  # value contrast = polka-dot crown
         nt.links.new(oi.outputs["Random"], ramp.inputs["Fac"])
         nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-    ico = _prim_mesh_once("ico", "CanopyBlobMesh", subdivisions=2)
+    ico = _prim_mesh_once("ico", "CanopyBlobMesh", subdivisions=3)
+    if not ico.get("lumpy"):  # displace the SHARED mesh once with smooth noise: perfect ico spheres
+        for v in ico.vertices:  # read as balls at any distance; lumps break the silhouette
+            f = 1.0 + 0.20 * math.sin(v.co.x * 3.1 + 1.7) * math.sin(v.co.y * 2.3 + 0.4) * math.sin(v.co.z * 2.7 + 3.1)
+            v.co.x *= f
+            v.co.y *= f
+            v.co.z *= f
+        ico["lumpy"] = True
     for p in ico.polygons:
         p.use_smooth = True
     if not ico.materials:
         ico.materials.append(foliage)
     for i, a in enumerate(anchors):  # caller-sized: dense enough that blobs merge into one crown mass
-        if i % 5 == 4:  # every 5th blob fills the crown INTERIOR, the rest skin the shell - a shell-only
-            a = a.lerp(Vector((cx, cy, cz)), 0.45)  # crown has see-through gaps that read as lollipop
-        r = rnd.uniform(0.65, 1.05) * spread * 0.95  # overlap: neighbours merge, no polka-dot crown
+        if i % 4 == 3:  # every 4th blob fills the crown INTERIOR, the rest skin the shell - a shell-only
+            a = a.lerp(Vector((cx, cy, cz)), 0.55)  # crown has see-through gaps that read as lollipop
+        r = rnd.uniform(0.85, 1.25) * spread  # deep overlap: neighbours merge into one lumpy mass
         b = bpy.data.objects.new(f"{name}_Canopy{i}", ico)
         _scene().collection.objects.link(b)
         b.location = (a.x, a.y, a.z + r * 0.25)
@@ -2102,6 +2112,21 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         b.rotation_euler = (rnd.uniform(0, 6.283), rnd.uniform(0, 6.283), rnd.uniform(0, 6.283))
         b.parent = parent
         made.append(b.name)
+    if cards_image:  # hybrid crown: blob mass for body/shadow + alpha leaf-cards on the outer rim -
+        quad = _unit_quad_mesh("LeafCardQuad")  # pure blobs read as broccoli, pure cards as confetti
+        cmat = _leaf_card_material(f"{name}_LeafMat", cards_image)
+        shell = anchors[len(anchors) // 2:] or anchors  # ellipsoid-shell anchors = the outer rim
+        for i, a in enumerate(shell):
+            d = bpy.data.objects.new(f"{name}_Shell{i}", quad)
+            _scene().collection.objects.link(d)
+            d.parent = parent
+            d.location = (a.x, a.y, a.z)
+            d.rotation_euler = (rnd.uniform(0, 6.283), rnd.uniform(0, 6.283), rnd.uniform(0, 6.283))
+            s = crown_r * rnd.uniform(0.50, 0.72)  # small cards erode to confetti at range
+            d.scale = (s, s, s)
+            if len(d.data.materials) == 0 and len(d.data.polygons) > 0:
+                d.data.materials.append(cmat)
+            made.append(d.name)
     return made
 
 
@@ -2300,7 +2325,8 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
     mesh (constant memory, fast render), with seeded per-instance rotation z and 0.85-1.15 scale jitter.
     max_blobs: canopy anchors per tree - raise it for distant treelines (small sparse cards read as
     confetti at range). canopy_detail: "cards" (alpha leaf-cards, best near the camera) or "solid"
-    (merged blob crown mass) - alpha cards erode away past ~40m, so distant treelines need "solid".
+    (merged blob crown mass + a leaf-card outer shell when leaf_image is given - blob body for mass
+    and shadow, cards for a leafy silhouette; pure blobs read as broccoli, pure cards as confetti).
     Returns the tree EMPTY names and the engine actually used."""
     import random
     xmin, ymin, xmax, ymax = region or [-10, -10, 10, 10]
@@ -2339,7 +2365,8 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
                 solid = canopy_detail == "solid"
                 _attach_canopy(tpl, inst, f"{name}_{i:02d}", seed * 100 + i, max_blobs=max_blobs,
                                leaf_tpl=None if solid else leaf_tpl,
-                               leaf_image="" if solid else leaf_image)
+                               leaf_image="" if solid else leaf_image,
+                               cards_image=leaf_image if solid else "")
                 jitter = rnd.uniform(0.85, 1.15)
                 h = rnd.uniform(hmin, hmax)
                 if span > 0.01:
