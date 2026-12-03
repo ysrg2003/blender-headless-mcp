@@ -2486,7 +2486,7 @@ def scatter_grass(name: str = "Grass", region: list[float] | None = None, count:
         lean_amt = rnd.uniform(0.0, 0.35) * th  # radially identical pincushions
         for bl in range(blades):
             ang = rnd.uniform(0, 6.283)
-            bx, by = x + rnd.uniform(-0.06, 0.06), y + rnd.uniform(-0.06, 0.06)
+            bx, by = x + rnd.uniform(-0.035, 0.035), y + rnd.uniform(-0.035, 0.035)
             w = width * rnd.uniform(0.6, 1.5)  # identical ribbon widths read as plastic spikes
             dx, dy = math.cos(ang) * w / 2, math.sin(ang) * w / 2
             bend = rnd.uniform(0.05, 0.30) * th  # blades lean over: straight spikes read synthetic
@@ -2494,15 +2494,21 @@ def scatter_grass(name: str = "Grass", region: list[float] | None = None, count:
                 bend *= 2.2
             bxv = math.cos(ang) * bend + math.cos(lean_ang) * lean_amt
             byv = math.sin(ang) * bend + math.sin(lean_ang) * lean_amt
-            hh = th * rnd.uniform(0.7, 1.15)
+            # one tall blade per tuft over a short underlayer: uniform-height tufts read as spikes
+            hh = th * (rnd.uniform(0.85, 1.15) if bl == 0 else rnd.uniform(0.40, 0.85))
             k = len(verts)
+            # two quads with a mid row: a single offset quad still reads as a straight spike;
+            # the CURVE is what makes a blade read as grass
+            mx, my, mz = bx + bxv * 0.45, by + byv * 0.45, z + hh * 0.55
             verts += [(bx - dx, by - dy, z), (bx + dx, by + dy, z),
-                      (bx + bxv + dx * 0.12, by + byv + dy * 0.12, z + hh),
-                      (bx + bxv - dx * 0.12, by + byv - dy * 0.12, z + hh)]
-            faces.append((k, k + 1, k + 2, k + 3))
+                      (mx - dx * 0.55, my - dy * 0.55, mz), (mx + dx * 0.55, my + dy * 0.55, mz),
+                      (bx + bxv - dx * 0.10, by + byv - dy * 0.10, z + hh),
+                      (bx + bxv + dx * 0.10, by + byv + dy * 0.10, z + hh)]
+            faces.append((k, k + 1, k + 3, k + 2))
+            faces.append((k + 2, k + 3, k + 5, k + 4))
             j = rnd.uniform(0.0, 1.0)  # per-blade shade jitter: kills the single-flat-green read
-            jitters += [j, j, j, j]
-            tips += [0.0, 0.0, 1.0, 1.0]  # dark base -> lit tip, like real grass in sun
+            jitters += [j] * 6
+            tips += [0.0, 0.0, 0.55, 0.55, 1.0, 1.0]  # dark base -> lit tip, like real grass in sun
         placed += 1
     me = bpy.data.meshes.new(name)
     me.from_pydata(verts, [], faces)
@@ -2728,11 +2734,11 @@ def _ridge_material(name, rc):
     nt = m.node_tree
     bsdf = nt.nodes.get("Principled BSDF")
     noise = nt.nodes.new("ShaderNodeTexNoise")
-    noise.inputs["Scale"].default_value = 0.8
-    noise.inputs["Detail"].default_value = 2.0
+    noise.inputs["Scale"].default_value = 3.5  # <1 is ONE wash per ridge = flat plastic hill;
+    noise.inputs["Detail"].default_value = 3.0  # 3.5 gives several light/dark patches per slope
     ramp = nt.nodes.new("ShaderNodeValToRGB")
-    ramp.color_ramp.elements[0].color = (*[c * 0.70 for c in rc], 1.0)
-    ramp.color_ramp.elements[1].color = (*[min(1.0, c * 1.14) for c in rc], 1.0)
+    ramp.color_ramp.elements[0].color = (*[c * 0.62 for c in rc], 1.0)
+    ramp.color_ramp.elements[1].color = (*[min(1.0, c * 1.22) for c in rc], 1.0)
     tc = nt.nodes.new("ShaderNodeTexCoord")
     nt.links.new(tc.outputs["Generated"], noise.inputs["Vector"])
     nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
@@ -2820,7 +2826,7 @@ def build_cottage(name: str = "Cottage", location: list[float] | None = None, ro
                           roughness=0.9, tex_scale=0.6, bump=0.3 if stone_image else 0.0, coord="Object")
     roof_mat = _tex_material(f"{name}_Roof", roof_image or None, roof_color or [0.30, 0.13, 0.10],
                              roughness=0.7, tex_scale=1.2, mute=0.25)  # raw tile textures shout orange
-    wood = _tex_material(f"{name}_Wood", None, [0.25, 0.15, 0.08], roughness=0.8)
+    wood = _tex_material(f"{name}_Wood", None, [0.16, 0.095, 0.05], roughness=0.8)  # renders ~2x brighter under HDRI + AgX
     trim = _tex_material(f"{name}_Trim", None, [0.85, 0.83, 0.78], roughness=0.7)
     glass = _tex_material(f"{name}_Glass", None, [0.05, 0.08, 0.11], roughness=0.18)  # bright glossy panes glow like screens
 
@@ -2855,6 +2861,24 @@ def build_cottage(name: str = "Cottage", location: list[float] | None = None, ro
     box("Step1", 1.4, 0.5, 0.16, 0.0, -depth / 2 - 0.45, 0.08, stone)
     box("Step2", 1.4, 0.5, 0.16, 0.0, -depth / 2 - 0.28, 0.24, stone)
     box("Chimney", 0.5, 0.5, 1.1, width / 4, depth / 6, za + 0.2, stone)
+    # porch: shed-roof awning on two posts over the door - a bare door on a flat wall reads as a
+    # decal; the little awning is what makes the entrance read as an entrance
+    pw, pd = 1.7, 0.75
+    py0, py1 = -depth / 2 - pd, -depth / 2 + 0.02
+    pz0, pz1, pt = 2.02, 2.40, 0.06
+    pv = [(-pw / 2, py0, pz0), (pw / 2, py0, pz0), (pw / 2, py1, pz1), (-pw / 2, py1, pz1),
+          (-pw / 2, py0, pz0 - pt), (pw / 2, py0, pz0 - pt), (pw / 2, py1, pz1 - pt), (-pw / 2, py1, pz1 - pt)]
+    pf = [(0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)]
+    pmesh = bpy.data.meshes.new(f"{name}_PorchMesh")
+    pmesh.from_pydata(pv, [], pf)
+    pmesh.update()
+    porch = bpy.data.objects.new(f"{name}_Porch", pmesh)
+    _scene().collection.objects.link(porch)
+    porch.parent = root
+    pmesh.materials.append(roof_mat)
+    parts["Porch"] = porch.name
+    box("PorchPostL", 0.07, 0.07, 1.95, -pw / 2 + 0.07, py0 + 0.07, 0.98, wood)
+    box("PorchPostR", 0.07, 0.07, 1.95, pw / 2 - 0.07, py0 + 0.07, 0.98, wood)
     return {"cottage": root.name, "parts": parts}
 
 
