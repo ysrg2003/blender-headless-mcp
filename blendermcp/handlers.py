@@ -1844,11 +1844,14 @@ def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_sca
     return m
 
 
-def set_hdri_world(image_path: str, strength: float = 1.0, rotation_deg: float = 0.0, name: str = "World") -> dict:
+def set_hdri_world(image_path: str, strength: float = 1.0, rotation_deg: float = 0.0, name: str = "World",
+                   saturation: float = 1.0, value: float = 1.0) -> dict:
     """Set the world sky to an equirectangular HDRI (e.g. a Poly Haven CC0 .hdr downloaded beforehand).
     This is the realism baseline for outdoor scenes: image-based lighting, real sky colour and reflections.
     image_path: local .hdr/.exr file. strength: light energy multiplier (0.7-1.2 overcast). rotation_deg:
-    spins the sky around Z to place the sun/clouds where the shot needs them."""
+    spins the sky around Z to place the sun/clouds where the shot needs them. saturation/value: grade the
+    sky (and the light it casts) - many stock HDRIs are over-saturated and dramatic for a soft cinematic
+    still; saturation ~0.4-0.6 with value ~1.05 pulls them toward a pale, hazy reference sky."""
     sc = _scene()
     w = bpy.data.worlds.get(name) or bpy.data.worlds.new(name)
     w.use_nodes = True
@@ -1866,9 +1869,17 @@ def set_hdri_world(image_path: str, strength: float = 1.0, rotation_deg: float =
         mapping.inputs["Rotation"].default_value[2] = math.radians(rotation_deg)
         nt.links.new(coord.outputs["Generated"], mapping.inputs["Vector"])
         nt.links.new(mapping.outputs["Vector"], env.inputs["Vector"])
-    nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+    src = env.outputs["Color"]
+    if saturation != 1.0 or value != 1.0:
+        hue = nt.nodes.new("ShaderNodeHueSaturation")
+        hue.inputs["Saturation"].default_value = saturation
+        hue.inputs["Value"].default_value = value
+        nt.links.new(src, hue.inputs["Color"])
+        src = hue.outputs["Color"]
+    nt.links.new(src, bg.inputs["Color"])
     nt.links.new(bg.outputs["Background"], outn.inputs["Surface"])
-    return {"world": w.name, "hdri": os.path.basename(image_path), "strength": strength}
+    return {"world": w.name, "hdri": os.path.basename(image_path), "strength": strength,
+            "saturation": saturation, "value": value}
 
 
 _MTREE_GEN_SCRIPT = r'''

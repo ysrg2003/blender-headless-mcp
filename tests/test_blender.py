@@ -171,3 +171,26 @@ def test_mountains_hill_shape_shared_smooth_mesh(scene):
         "smooth=all(all(p.use_smooth for p in o.data.polygons) for o in obs)\n"
         "result=(len(meshes), smooth)")})
     assert res["result"] == [1, True]
+
+
+def test_hdri_world_saturation_grade(scene, tmp_path):
+    b = scene
+    # tiny synthetic equirect HDR so the test needs no downloaded asset
+    import struct, os
+    hdr = tmp_path / "sky.hdr"
+    hdr.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n" + bytes([150, 60, 60, 128]) * 2)
+    r = b.call("set_hdri_world", {"image_path": str(hdr), "strength": 1.0, "saturation": 0.45, "value": 1.05})
+    assert r["saturation"] == 0.45 and r["value"] == 1.05
+    res = b.call("exec_python", {"code": (
+        "nt=bpy.data.worlds['World'].node_tree\n"
+        "hues=[n for n in nt.nodes if n.type=='HUE_SAT']\n"
+        "result=(len(hues), round(hues[0].inputs['Saturation'].default_value,2) if hues else None)\n"
+        "bg=[n for n in nt.nodes if n.type=='BACKGROUND'][0]\n"
+        "result=result+(bg.inputs['Color'].links[0].from_node.type,)")})
+    assert res["result"] == [1, 0.45, "HUE_SAT"]
+    # default keeps the direct link, no hue node
+    r2 = b.call("set_hdri_world", {"image_path": str(hdr)})
+    res2 = b.call("exec_python", {"code": (
+        "nt=bpy.data.worlds['World'].node_tree\n"
+        "result=sum(1 for n in nt.nodes if n.type=='HUE_SAT')")})
+    assert res2["result"] == 0

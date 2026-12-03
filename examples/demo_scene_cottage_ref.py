@@ -33,7 +33,7 @@ def build(b: Bridge) -> str:
     b.call("render_settings", {"engine": "CYCLES", "samples": 8, "denoise": True})
     b.call("set_scene", {"width": W, "height": H})
     b.call("set_hdri_world", {"image_path": os.path.join(ASSETS, "sky_partly_cloudy_1k.hdr"),
-                              "strength": 1.1})
+                              "strength": 1.1, "saturation": 0.45, "value": 1.05})
     # meadow with the lake at +X (beside the cottage), far bank rising at x=30 for the far treeline
     b.call("build_terrain", {"shore_y": -0.5, "orientation": "x", "size_x": 80.0,
                              "y_min": -30.0, "y_max": 60.0, "land_height": 0.4, "bed_depth": -0.6,
