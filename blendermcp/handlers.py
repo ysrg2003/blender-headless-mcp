@@ -2465,6 +2465,7 @@ def scatter_grass(name: str = "Grass", region: list[float] | None = None, count:
     hmin, hmax = height or [0.15, 0.40]
     avoid = avoid or []
     verts, faces = [], []
+    jitters, tips = [], []
     placed = 0
     tries = 0
     while placed < count and tries < count * 4:
@@ -2473,25 +2474,42 @@ def scatter_grass(name: str = "Grass", region: list[float] | None = None, count:
         y = rnd.uniform(ymin, ymax)
         if any((x - ax) ** 2 + (y - ay) ** 2 < ar * ar for ax, ay, ar in avoid):
             continue
+        # patchy density: a uniform grid of tufts reads as a lawn; real meadows have bare/thin spots
+        n = 0.5 + 0.5 * math.sin(x * 0.33 + 1.3) * math.sin(y * 0.27 + 0.7)
+        if rnd.random() > 0.40 + 0.60 * n:
+            continue
         z = _ground_z(x, y)
         if waterline is not None and z < waterline:
             continue
         th = rnd.uniform(hmin, hmax)
+        lean_ang = rnd.uniform(0, 6.283)  # one lean direction per tuft: wind-brushed clumps, not
+        lean_amt = rnd.uniform(0.0, 0.35) * th  # radially identical pincushions
         for bl in range(blades):
             ang = rnd.uniform(0, 6.283)
-            bx, by = x + rnd.uniform(-0.05, 0.05), y + rnd.uniform(-0.05, 0.05)
-            dx, dy = math.cos(ang) * width / 2, math.sin(ang) * width / 2
+            bx, by = x + rnd.uniform(-0.06, 0.06), y + rnd.uniform(-0.06, 0.06)
+            w = width * rnd.uniform(0.6, 1.5)  # identical ribbon widths read as plastic spikes
+            dx, dy = math.cos(ang) * w / 2, math.sin(ang) * w / 2
             bend = rnd.uniform(0.05, 0.30) * th  # blades lean over: straight spikes read synthetic
-            bxv, byv = math.cos(ang) * bend, math.sin(ang) * bend
+            if rnd.random() < 0.12:  # a few flopped blades per tuft break the military-haircut read
+                bend *= 2.2
+            bxv = math.cos(ang) * bend + math.cos(lean_ang) * lean_amt
+            byv = math.sin(ang) * bend + math.sin(lean_ang) * lean_amt
             hh = th * rnd.uniform(0.7, 1.15)
             k = len(verts)
             verts += [(bx - dx, by - dy, z), (bx + dx, by + dy, z),
-                      (bx + bxv + dx * 0.25, by + byv + dy * 0.25, z + hh),
-                      (bx + bxv - dx * 0.25, by + byv - dy * 0.25, z + hh)]
+                      (bx + bxv + dx * 0.12, by + byv + dy * 0.12, z + hh),
+                      (bx + bxv - dx * 0.12, by + byv - dy * 0.12, z + hh)]
             faces.append((k, k + 1, k + 2, k + 3))
+            j = rnd.uniform(0.0, 1.0)  # per-blade shade jitter: kills the single-flat-green read
+            jitters += [j, j, j, j]
+            tips += [0.0, 0.0, 1.0, 1.0]  # dark base -> lit tip, like real grass in sun
         placed += 1
     me = bpy.data.meshes.new(name)
     me.from_pydata(verts, [], faces)
+    ca = me.color_attributes.new(name="blade_jitter", type="FLOAT", domain="POINT")
+    ca.data.foreach_set("value", jitters)
+    cb = me.color_attributes.new(name="blade_tip", type="FLOAT", domain="POINT")
+    cb.data.foreach_set("value", tips)
     me.update()
     o = bpy.data.objects.new(name, me)
     _scene().collection.objects.link(o)
@@ -2509,7 +2527,29 @@ def scatter_grass(name: str = "Grass", region: list[float] | None = None, count:
     tc = nt.nodes.new("ShaderNodeTexCoord")
     nt.links.new(tc.outputs["Generated"], noise.inputs["Vector"])
     nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
-    nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    jn = nt.nodes.new("ShaderNodeVertexColor")  # per-blade value jitter
+    jn.layer_name = "blade_jitter"
+    jmr = nt.nodes.new("ShaderNodeMapRange")
+    jmr.inputs["To Min"].default_value = 0.55
+    jmr.inputs["To Max"].default_value = 1.30
+    nt.links.new(jn.outputs["Color"], jmr.inputs["Value"])
+    mul1 = nt.nodes.new("ShaderNodeMixRGB")
+    mul1.blend_type = "MULTIPLY"
+    mul1.inputs["Fac"].default_value = 1.0
+    nt.links.new(ramp.outputs["Color"], mul1.inputs[1])
+    nt.links.new(jmr.outputs["Result"], mul1.inputs[2])
+    tn = nt.nodes.new("ShaderNodeVertexColor")  # dark base -> lit tip gradient
+    tn.layer_name = "blade_tip"
+    tmr = nt.nodes.new("ShaderNodeMapRange")
+    tmr.inputs["To Min"].default_value = 0.45
+    tmr.inputs["To Max"].default_value = 1.25
+    nt.links.new(tn.outputs["Color"], tmr.inputs["Value"])
+    mul2 = nt.nodes.new("ShaderNodeMixRGB")
+    mul2.blend_type = "MULTIPLY"
+    mul2.inputs["Fac"].default_value = 1.0
+    nt.links.new(mul1.outputs["Color"], mul2.inputs[1])
+    nt.links.new(tmr.outputs["Result"], mul2.inputs[2])
+    nt.links.new(mul2.outputs["Color"], bsdf.inputs["Base Color"])
     me.materials.append(mat)
     return {"object": o.name, "tufts": placed, "blades": placed * blades, "faces": len(faces)}
 

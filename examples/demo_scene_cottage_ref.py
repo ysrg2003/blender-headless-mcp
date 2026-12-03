@@ -41,9 +41,9 @@ def build(b: Bridge) -> str:
                              "image_path": os.path.join(ASSETS, "leafy_grass_diff_1k.jpg"),
                              "tex_scale": 10.0, "subdiv": 96, "mute": 0.40, "tint": [0.38, 0.58, 0.27], "end_y": 28.0})
     b.call("build_water", {"location": [10, 0, 0.12], "size": 60.0,
-                           "color": [0.01, 0.03, 0.025], "roughness": 0.15, "wave": 0.08})
+                           "color": [0.02, 0.05, 0.045], "roughness": 0.05, "wave": 0.05})
     b.call("build_path", {"points": [[-0.7, -16], [-1.3, -11], [-2.1, -7], [-3.0, -4.2], [-3.6, -2.8]],
-                          "width": 0.8, "color": [0.55, 0.52, 0.47], "bump": 0.6, "tex_scale": 1.2, "mute": 0.45, "value": 2.3,
+                          "width": 0.8, "color": [0.62, 0.59, 0.52], "bump": 0.6, "tex_scale": 1.2, "mute": 0.2, "value": 3.0,
                           "image_path": os.path.join(ASSETS, "rocky_terrain_02_diff_1k.jpg")})
     b.call("build_cottage", {"location": [-4.5, -2.0, 0.42], "rotation_deg": 55.0,
                              "stone_image": os.path.join(ASSETS, "old_stone_wall_diff_1k.jpg"),
@@ -84,7 +84,7 @@ def build(b: Bridge) -> str:
             t = s / seg
             path_avoid.append([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, 0.75])
     g = b.call("scatter_grass", {"name": "MeadowNear", "region": [-9, -18, -0.55, 2], "count": 13000,
-                                 "seed": 21, "height": [0.07, 0.22], "waterline": 0.15,
+                                 "seed": 21, "height": [0.05, 0.17], "width": 0.009, "waterline": 0.15,
                                  "avoid": path_avoid + [[-4.5, -2.0, 2.2]]})
     print("MeadowNear:", g.get("tufts"), "tufts")
     g3 = b.call("scatter_grass", {"name": "ShoreGrass", "region": [-0.5, -18, 2.2, 0], "count": 3500,
@@ -113,7 +113,7 @@ import bpy
 cam = bpy.data.objects['%s'].data
 cam.dof.use_dof = True
 cam.dof.focus_distance = 14.0
-cam.dof.aperture_fstop = 5.6
+cam.dof.aperture_fstop = 3.2  # shallow: soft foreground wash + creamy far shore = the cinematic read
 sc = bpy.context.scene
 try:
     sc.view_settings.look = 'AgX - Medium High Contrast'
