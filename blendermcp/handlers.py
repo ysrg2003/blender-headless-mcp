@@ -1775,11 +1775,13 @@ def blender_version() -> dict:
 # ----------------------------------------------------------------------------- scene builders (real 3D sets)
 
 def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_scale=4.0, bump=0.0,
-                  noise_wave=0.0, coord="Generated", mute: float = 0.0, tint=None):
+                  noise_wave=0.0, coord="Generated", mute: float = 0.0, tint=None, value: float = 1.0):
     """Principled material with an optional image texture (Mapping-scaled) and bump. coord: 'Generated'
     (0-1 over the object's bbox - right for terrain/water) or 'Object' (local metres, undistorted by
     object scale - right for buildings and parts). mute: 0-1 desaturates/darkens the texture toward a
-    muted natural palette (bright autumn ground reads garish at 0)."""
+    muted natural palette (bright autumn ground reads garish at 0). NOTE: with image_path the TEXTURE
+    owns Base Color - base_color is ignored. mute only darkens; to lighten a dark texture use value
+    (>1 brightens the HueSat Value channel), e.g. dark gravel texture + value 1.6 for sunlit paths."""
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -1802,10 +1804,10 @@ def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_sca
         nt.links.new(coord.outputs["Object" if coord == "Object" else "Generated"], mapn.inputs["Vector"])
         nt.links.new(mapn.outputs["Vector"], tex.inputs["Vector"])
         src = tex.outputs["Color"]
-        if mute > 0.0:
+        if mute > 0.0 or value != 1.0:
             hs = nt.nodes.new("ShaderNodeHueSaturation")
             hs.inputs["Saturation"].default_value = max(0.05, 1.0 - mute)
-            hs.inputs["Value"].default_value = max(0.3, 1.0 - mute * 0.5)
+            hs.inputs["Value"].default_value = max(0.3, 1.0 - mute * 0.5) * value
             nt.links.new(src, hs.inputs["Color"])
             src = hs.outputs["Color"]
         if tint is not None:  # multiply the texture toward a colour: keeps detail, kills pale washout
@@ -2599,7 +2601,8 @@ def _ground_z(x: float, y: float) -> float:
 
 def build_path(name: str = "Path", points: list | None = None, width: float = 1.3, z: float | None = None,
                color: list[float] | None = None, image_path: str = "", tex_scale: float = 30.0,
-               bump: float = 0.0, mute: float = 0.0, tint: list[float] | None = None) -> dict:
+               bump: float = 0.0, mute: float = 0.0, tint: list[float] | None = None,
+               value: float = 1.0) -> dict:
     """Dirt path: a flat ribbon mesh through the given [x, y] waypoints (metres). z: constant height;
     leave it None to CONFORM to the terrain (each waypoint at ground height + 3cm) - a constant z
     floats over dips and sinks into bumps on undulating ground. image_path: optional
@@ -2627,7 +2630,7 @@ def build_path(name: str = "Path", points: list | None = None, width: float = 1.
     _scene().collection.objects.link(o)
     mesh.materials.append(_tex_material(f"{name}_Mat", image_path or None, color or [0.34, 0.26, 0.17],
                                         roughness=1.0, tex_scale=tex_scale, bump=bump, mute=mute,
-                                        tint=tint))
+                                        tint=tint, value=value))
     return _info(o)
 
 

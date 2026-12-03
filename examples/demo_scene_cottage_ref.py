@@ -43,7 +43,7 @@ def build(b: Bridge) -> str:
     b.call("build_water", {"location": [10, 0, 0.12], "size": 60.0,
                            "color": [0.01, 0.03, 0.025], "roughness": 0.15, "wave": 0.08})
     b.call("build_path", {"points": [[-0.7, -16], [-1.3, -11], [-2.1, -7], [-3.0, -4.2], [-3.6, -2.8]],
-                          "width": 0.8, "color": [0.60, 0.57, 0.52], "bump": 0.6, "tex_scale": 1.2, "mute": 0.75,
+                          "width": 0.8, "color": [0.55, 0.52, 0.47], "bump": 0.6, "tex_scale": 1.2, "mute": 0.45, "value": 2.3,
                           "image_path": os.path.join(ASSETS, "rocky_terrain_02_diff_1k.jpg")})
     b.call("build_cottage", {"location": [-4.5, -2.0, 0.42], "rotation_deg": 55.0,
                              "stone_image": os.path.join(ASSETS, "old_stone_wall_diff_1k.jpg"),
