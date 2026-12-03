@@ -2008,7 +2008,7 @@ def _unit_quad_mesh(name):
 
 
 def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, leaf_color=None,
-                   leaf_tpl=None, leaf_image: str = "", cards_image: str = ""):
+                   leaf_tpl=None, leaf_image: str = "", cards_image: str = "", tip_share: float = 0.5):
     """Procedural canopy on a bare branchy trunk: anchors are a seeded random subset of upper-branch
     verts (clusters land where branch verts concentrate - the tips). Foliage per anchor, parented to
     `parent` (mesh space = parent-local space): alpha leaf-cards when leaf_image is given (a leaf-cluster
@@ -2036,7 +2036,8 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
     cands.sort(key=lambda v: -(v.x * v.x + v.y * v.y))  # crown rim first: kills the bare-pole look
     outer = cands[: max(max_blobs * 2, len(cands) // 3)]
     rnd.shuffle(outer)
-    anchors = outer[: max_blobs // 2]  # half from real branch tips: the crown follows the skeleton
+    anchors = outer[: int(max_blobs * tip_share)]  # branch-tip anchors follow the skeleton - but they
+    # CLUMP at a few tips, and clumped foliage reads as a grape bunch; lower tip_share for distant trees
     if cands:  # other half fills the crown ellipsoid shell: no bare pole, no gaps between puffs
         cz = zmin + span_z * 0.60
         while len(anchors) < max_blobs:
@@ -2079,6 +2080,10 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         return made
     foliage = _tex_material(f"{name}_Foliage", None, leaf_color or [0.02, 0.045, 0.018],
                             roughness=1.0, noise_wave=0.6)
+    _fbsdf = foliage.node_tree.nodes.get("Principled BSDF")  # emission lift: a smooth sphere in sun
+    _fbase = (leaf_color or [0.02, 0.045, 0.018])[:3]  # shows a full light->dark gradient, and that
+    _fbsdf.inputs["Emission Color"].default_value = (*_fbase, 1.0)  # per-ball gradient is what makes
+    _fbsdf.inputs["Emission Strength"].default_value = 0.5  # intersecting blobs read as a grape bunch
     if leaf_color is None:  # distant canopy mass: per-blob value/hue variation, not one flat green
         nt = foliage.node_tree
         bsdf = nt.nodes.get("Principled BSDF")
@@ -2366,7 +2371,8 @@ def scatter_trees(name: str = "Trees", region: list[float] | None = None, count:
                 _attach_canopy(tpl, inst, f"{name}_{i:02d}", seed * 100 + i, max_blobs=max_blobs,
                                leaf_tpl=None if solid else leaf_tpl,
                                leaf_image="" if solid else leaf_image,
-                               cards_image=leaf_image if solid else "")
+                               cards_image=leaf_image if solid else "",
+                               tip_share=0.22 if solid else 0.5)
                 jitter = rnd.uniform(0.85, 1.15)
                 h = rnd.uniform(hmin, hmax)
                 if span > 0.01:
@@ -2734,21 +2740,23 @@ def _ridge_material(name, rc):
     nt = m.node_tree
     bsdf = nt.nodes.get("Principled BSDF")
     noise = nt.nodes.new("ShaderNodeTexNoise")
-    noise.inputs["Scale"].default_value = 3.5  # <1 is ONE wash per ridge = flat plastic hill;
-    noise.inputs["Detail"].default_value = 3.0  # 3.5 gives several light/dark patches per slope
+    noise.inputs["Scale"].default_value = 8.0  # Generated is normalized PER RIDGE: single
+    noise.inputs["Detail"].default_value = 3.0  # digits are one giant wash = flat plastic hill
     ramp = nt.nodes.new("ShaderNodeValToRGB")
-    ramp.color_ramp.elements[0].color = (*[c * 0.62 for c in rc], 1.0)
-    ramp.color_ramp.elements[1].color = (*[min(1.0, c * 1.22) for c in rc], 1.0)
+    ramp.color_ramp.elements[0].color = (*[c * 0.45 for c in rc], 1.0)  # wide contrast + tight band:
+    ramp.color_ramp.elements[1].color = (*[min(1.0, c * 1.45) for c in rc], 1.0)  # haze + AgX crush
+    ramp.color_ramp.elements[0].position = 0.30  # gentle variation into flat plastic at distance
+    ramp.color_ramp.elements[1].position = 0.70
     tc = nt.nodes.new("ShaderNodeTexCoord")
     nt.links.new(tc.outputs["Generated"], noise.inputs["Vector"])
     nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
     fine = nt.nodes.new("ShaderNodeTexNoise")  # second octave at tree scale: one noise octave is
-    fine.inputs["Scale"].default_value = 14.0  # a few blobs per slope; forested ridges have a
+    fine.inputs["Scale"].default_value = 45.0  # a few blobs per slope; forested ridges have a
     fine.inputs["Detail"].default_value = 2.0  # fine-grained texture from the canopy itself
     nt.links.new(tc.outputs["Generated"], fine.inputs["Vector"])
     fmix = nt.nodes.new("ShaderNodeMixRGB")
     fmix.blend_type = "MULTIPLY"
-    fmix.inputs["Fac"].default_value = 0.35
+    fmix.inputs["Fac"].default_value = 0.5
     fmix.inputs[2].default_value = (0.55, 0.55, 0.55, 1.0)
     nt.links.new(fine.outputs["Fac"], fmix.inputs[2])
     nt.links.new(ramp.outputs["Color"], fmix.inputs[1])
@@ -2792,6 +2800,15 @@ def build_mountains(name: str = "Mountains", y: float = 48.0, span: float = 90.0
                 r = max(3.0, min(r, yy - front_clear_y))
             if shape == "hill":  # rounded rolling ridge: shared ico mesh, linked dup, jittered scale
                 me = _prim_mesh_once("ico", f"{name}_HillMesh", subdivisions=3)
+                if not me.get("roughened"):  # a smooth ellipsoid reads as plastic - displace the shared
+                    for v in me.vertices:  # mesh once with multi-octave noise: bumpy forested slope
+                        c = v.co
+                        f = (1.0 + 0.15 * math.sin(c.x * 4.3 + 1.2) * math.sin(c.y * 3.7 + 0.5) * math.sin(c.z * 4.9 + 2.1)
+                             + 0.07 * math.sin(c.x * 11.0 + 4.0) * math.sin(c.y * 9.0 + 1.0) * math.sin(c.z * 12.0 + 3.0))
+                        v.co.x *= f
+                        v.co.y *= f
+                        v.co.z *= f
+                    me["roughened"] = True
                 o = bpy.data.objects.new(f"{name}_r{row}_{i:02d}", me)
                 _scene().collection.objects.link(o)
                 o.location = (x, yy + rnd.uniform(-4, 4), h * 0.35 - 0.5)
