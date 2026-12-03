@@ -43,7 +43,7 @@ def build(b: Bridge) -> str:
     b.call("build_water", {"location": [10, 0, 0.12], "size": 60.0,
                            "color": [0.02, 0.05, 0.045], "roughness": 0.05, "wave": 0.05})
     b.call("build_path", {"points": [[-0.7, -16], [-1.3, -11], [-2.1, -7], [-3.0, -4.2], [-3.6, -2.8]],
-                          "width": 0.8, "color": [0.62, 0.59, 0.52], "bump": 0.6, "tex_scale": 1.2, "mute": 0.2, "value": 3.0,
+                          "width": 0.8, "color": [0.5, 0.48, 0.44], "bump": 0.6, "tex_scale": 1.2, "mute": 0.0, "value": 2.0,
                           "image_path": os.path.join(ASSETS, "rocky_terrain_02_diff_1k.jpg")})
     b.call("build_cottage", {"location": [-4.5, -2.0, 0.42], "rotation_deg": 55.0,
                              "stone_image": os.path.join(ASSETS, "old_stone_wall_diff_1k.jpg"),
@@ -99,7 +99,7 @@ def build(b: Bridge) -> str:
     b.call("build_mountains", {"y": 95.0, "span": 240.0, "count": 12, "seed": 8, "rows": 3,
                                "front_clear_y": 55.0,
                                "height": [18.0, 26.0], "color": [0.09, 0.15, 0.13],
-                               "haze": [0.30, 0.40, 0.38], "shape": "hill"})
+                               "haze": [0.45, 0.55, 0.52], "shape": "hill"})  # stronger aerial haze: the near hill read as flat plastic)
     cam = b.call("add_camera", {"name": "Cam", "lens": 28.0})
     name = cam.get("camera", cam.get("name", "Cam"))
     b.call("set_active_camera", {"name": name})
@@ -113,7 +113,7 @@ import bpy
 cam = bpy.data.objects['%s'].data
 cam.dof.use_dof = True
 cam.dof.focus_distance = 14.0
-cam.dof.aperture_fstop = 3.2  # shallow: soft foreground wash + creamy far shore = the cinematic read
+cam.dof.aperture_fstop = 2.0  # 28mm has deep DOF: needs f/2 for the soft foreground wash
 sc = bpy.context.scene
 try:
     sc.view_settings.look = 'AgX - Medium High Contrast'

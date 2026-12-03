@@ -2675,6 +2675,13 @@ def build_path(name: str = "Path", points: list | None = None, width: float = 1.
     floats over dips and sinks into bumps on undulating ground. image_path: optional
     tiling ground texture (gravel/dirt); otherwise a flat color. bump: noise-free image bump strength."""
     pts = points or [[0.5, -14], [0.2, -8], [0.5, -2.5]]
+    if z is None:  # subdivide to <=0.6m segments: a sparse polyline floats over/dips into terrain
+        dense = [pts[0]]  # between waypoints - the hard dark seam along the edge is the ribbon
+        for (x1, y1), (x2, y2) in zip(pts, pts[1:]):  # cutting through a bump
+            steps = max(1, int(math.hypot(x2 - x1, y2 - y1) / 0.6))
+            for s in range(1, steps + 1):
+                dense.append([x1 + (x2 - x1) * s / steps, y1 + (y2 - y1) * s / steps])
+        pts = dense
     zs = [_ground_z(x, y) + 0.03 if z is None else z for x, y in pts]
     verts, faces = [], []
     for i, (x, y) in enumerate(pts):
@@ -2815,7 +2822,7 @@ def build_cottage(name: str = "Cottage", location: list[float] | None = None, ro
                              roughness=0.7, tex_scale=1.2, mute=0.25)  # raw tile textures shout orange
     wood = _tex_material(f"{name}_Wood", None, [0.25, 0.15, 0.08], roughness=0.8)
     trim = _tex_material(f"{name}_Trim", None, [0.85, 0.83, 0.78], roughness=0.7)
-    glass = _tex_material(f"{name}_Glass", None, [0.13, 0.17, 0.22], roughness=0.08)
+    glass = _tex_material(f"{name}_Glass", None, [0.05, 0.08, 0.11], roughness=0.18)  # bright glossy panes glow like screens
 
     box("Walls", width, depth, wall_height, 0, 0, wall_height / 2, stone)
     # gabled roof prism (ridge along X), overhanging the walls
