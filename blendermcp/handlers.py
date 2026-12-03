@@ -2742,7 +2742,17 @@ def _ridge_material(name, rc):
     tc = nt.nodes.new("ShaderNodeTexCoord")
     nt.links.new(tc.outputs["Generated"], noise.inputs["Vector"])
     nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
-    nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    fine = nt.nodes.new("ShaderNodeTexNoise")  # second octave at tree scale: one noise octave is
+    fine.inputs["Scale"].default_value = 14.0  # a few blobs per slope; forested ridges have a
+    fine.inputs["Detail"].default_value = 2.0  # fine-grained texture from the canopy itself
+    nt.links.new(tc.outputs["Generated"], fine.inputs["Vector"])
+    fmix = nt.nodes.new("ShaderNodeMixRGB")
+    fmix.blend_type = "MULTIPLY"
+    fmix.inputs["Fac"].default_value = 0.35
+    fmix.inputs[2].default_value = (0.55, 0.55, 0.55, 1.0)
+    nt.links.new(fine.outputs["Fac"], fmix.inputs[2])
+    nt.links.new(ramp.outputs["Color"], fmix.inputs[1])
+    nt.links.new(fmix.outputs["Color"], bsdf.inputs["Base Color"])
     return m
 
 

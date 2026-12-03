@@ -84,7 +84,7 @@ def build(b: Bridge) -> str:
             t = s / seg
             path_avoid.append([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, 0.75])
     g = b.call("scatter_grass", {"name": "MeadowNear", "region": [-9, -18, -0.55, 2], "count": 13000,
-                                 "seed": 21, "height": [0.05, 0.17], "width": 0.009, "waterline": 0.15,
+                                 "seed": 21, "height": [0.05, 0.17], "width": 0.009, "blades": 8, "waterline": 0.15,
                                  "avoid": path_avoid + [[-4.5, -2.0, 2.2]]})
     print("MeadowNear:", g.get("tufts"), "tufts")
     g3 = b.call("scatter_grass", {"name": "ShoreGrass", "region": [-0.5, -18, 2.2, 0], "count": 3500,
@@ -94,7 +94,9 @@ def build(b: Bridge) -> str:
                                   "seed": 22, "height": [0.08, 0.22], "waterline": 0.15,
                                   "avoid": [[-4.5, -2.0, 3.2]]})
     print("MeadowFar:", g2.get("tufts"), "tufts")
-    b.call("scatter_flowers", {"name": "FlowersL", "region": [-8, -14, -1.6, 0], "count": 90, "seed": 12})
+    b.call("scatter_flowers", {"name": "FlowersL", "region": [-8, -14, -1.6, 0], "count": 140, "seed": 12, "height": [0.16, 0.34]})
+    b.call("scatter_flowers", {"name": "FlowersR", "region": [0.2, -13, 1.6, -2], "count": 100, "seed": 13, "height": [0.14, 0.30]})
+    b.call("scatter_reeds", {"name": "Reeds", "shore": "near", "count": 30, "seed": 15})  # ref: tall reeds on the near shore
     # layered green forested ridges
     b.call("build_mountains", {"y": 95.0, "span": 240.0, "count": 12, "seed": 8, "rows": 3,
                                "front_clear_y": 55.0,
