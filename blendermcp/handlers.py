@@ -1775,7 +1775,8 @@ def blender_version() -> dict:
 # ----------------------------------------------------------------------------- scene builders (real 3D sets)
 
 def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_scale=4.0, bump=0.0,
-                  noise_wave=0.0, coord="Generated", mute: float = 0.0, tint=None, value: float = 1.0):
+                  noise_wave=0.0, noise_scale: float = 2.5, coord="Generated", mute: float = 0.0,
+                  tint=None, value: float = 1.0):
     """Principled material with an optional image texture (Mapping-scaled) and bump. coord: 'Generated'
     (0-1 over the object's bbox - right for terrain/water) or 'Object' (local metres, undistorted by
     object scale - right for buildings and parts). mute: 0-1 desaturates/darkens the texture toward a
@@ -1829,7 +1830,7 @@ def _tex_material(name, image_path=None, base_color=None, roughness=0.8, tex_sca
         nt.links.new(src, bsdf.inputs["Base Color"])
     if noise_wave > 0.0:
         noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 2.5
+        noise.inputs["Scale"].default_value = noise_scale  # 2.5 = soft lumps; 10-15 = leaf grain
         noise.inputs["Detail"].default_value = 2.0
         bn = nt.nodes.new("ShaderNodeBump")
         bn.inputs["Strength"].default_value = noise_wave
@@ -2090,7 +2091,8 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
             made.append(d.name)
         return made
     foliage = _tex_material(f"{name}_Foliage", None, leaf_color or [0.02, 0.045, 0.018],
-                            roughness=1.0, noise_wave=0.6)
+                            roughness=1.0, noise_wave=0.6, noise_scale=12.0)  # fine grain: smooth
+    # spheres with soft lumps read as clay; fine surface grain reads as foliage mass at range
     _fbsdf = foliage.node_tree.nodes.get("Principled BSDF")  # emission lift: a smooth sphere in sun
     _fbase = (leaf_color or [0.02, 0.045, 0.018])[:3]  # shows a full light->dark gradient, and that
     _fbsdf.inputs["Emission Color"].default_value = (*_fbase, 1.0)  # per-ball gradient is what makes
@@ -2108,6 +2110,8 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
     if not ico.get("lumpy"):  # displace the SHARED mesh once with smooth noise: perfect ico spheres
         for v in ico.vertices:  # read as balls at any distance; lumps break the silhouette
             f = 1.0 + 0.20 * math.sin(v.co.x * 3.1 + 1.7) * math.sin(v.co.y * 2.3 + 0.4) * math.sin(v.co.z * 2.7 + 3.1)
+            f += 0.07 * math.sin(v.co.x * 9.7 + 0.3) * math.sin(v.co.y * 8.3 + 2.1) * math.sin(v.co.z * 10.9 + 1.2)
+            # second octave: low-freq lumps alone still read as big smooth bumps up close
             v.co.x *= f
             v.co.y *= f
             v.co.z *= f
@@ -2121,6 +2125,9 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
             a = a.lerp(Vector((cx, cy, cz)), 0.55)  # crown has see-through gaps that read as lollipop
         r = rnd.uniform(0.65, 1.45) * spread  # deep overlap + WIDE size variety: uniform-size blobs
         # tile into a polka-dot rhythm no amount of overlap hides
+        if cards_image:
+            r *= 0.45  # hybrid crown: many SMALL blobs merge into one granular mass while the
+            # leaf cards carry the surface - few big blobs tile into discrete broccoli bumps
         b = bpy.data.objects.new(f"{name}_Canopy{i}", ico)
         _scene().collection.objects.link(b)
         b.location = (a.x, a.y, a.z + r * 0.25)
@@ -2133,17 +2140,22 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
         quad = _unit_quad_mesh("LeafCardQuad")  # pure blobs read as broccoli, pure cards as confetti
         cmat = _leaf_card_material(f"{name}_LeafMat", cards_image)
         shell = anchors[len(anchors) // 2:] or anchors  # ellipsoid-shell anchors = the outer rim
-        for i, a in enumerate(shell):
-            d = bpy.data.objects.new(f"{name}_Shell{i}", quad)
-            _scene().collection.objects.link(d)
-            d.parent = parent
-            d.location = (a.x, a.y, a.z)
-            d.rotation_euler = (rnd.uniform(0, 6.283), rnd.uniform(0, 6.283), rnd.uniform(0, 6.283))
-            s = crown_r * rnd.uniform(0.50, 0.72)  # small cards erode to confetti at range
-            d.scale = (s, s, s)
-            if len(d.data.materials) == 0 and len(d.data.polygons) > 0:
-                d.data.materials.append(cmat)
-            made.append(d.name)
+        ci = 0
+        for a in shell:
+            for _ in range(2):  # two cards per rim anchor: one card per anchor leaves the shrunk
+                d = bpy.data.objects.new(f"{name}_Shell{ci}", quad)  # blobs poking through the gaps
+                ci += 1
+                _scene().collection.objects.link(d)
+                d.parent = parent
+                d.location = (a.x + rnd.uniform(-0.15, 0.15) * crown_r,
+                              a.y + rnd.uniform(-0.15, 0.15) * crown_r,
+                              a.z + rnd.uniform(-0.10, 0.10) * crown_r)
+                d.rotation_euler = (rnd.uniform(0, 6.283), rnd.uniform(0, 6.283), rnd.uniform(0, 6.283))
+                s = crown_r * rnd.uniform(0.62, 0.90)  # small cards erode to confetti at range
+                d.scale = (s, s, s)
+                if len(d.data.materials) == 0 and len(d.data.polygons) > 0:
+                    d.data.materials.append(cmat)
+                made.append(d.name)
     return made
 
 

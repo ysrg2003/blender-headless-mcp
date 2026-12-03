@@ -59,7 +59,7 @@ def build(b: Bridge) -> str:
     # far treeline across the lake (right background), standing on the far bank
     t2 = b.call("scatter_trees", {"name": "FarForest", "region": [24.5, -6, 34, 26], "count": 40,
                                   "seed": 42, "engine": "mtree", "bark_image": bark, "leaf_image": leaf,
-                                  "canopy_detail": "solid", "max_blobs": 90, "height": [8.0, 11.0]})
+                                  "canopy_detail": "solid", "max_blobs": 150, "height": [8.0, 11.0]})
     print("FarForest engine:", t2.get("engine"), t2.get("note", ""))
     # trees framing the left edge, near enough for alpha leaf-cards
     t3 = b.call("scatter_trees", {"name": "EdgeTrees", "region": [-16, -6, -8, 4], "count": 4,
@@ -69,7 +69,7 @@ def build(b: Bridge) -> str:
     print("EdgeTrees engine:", t3.get("engine"), t3.get("note", ""))
     t4 = b.call("scatter_trees", {"name": "LakeEndForest", "region": [-15, 30, 20, 42], "count": 20,
                                   "seed": 45, "engine": "mtree", "bark_image": bark, "leaf_image": leaf,
-                                  "canopy_detail": "solid", "max_blobs": 80, "height": [6.0, 10.0]})
+                                  "canopy_detail": "solid", "max_blobs": 140, "height": [6.0, 10.0]})
     print("LakeEndForest engine:", t4.get("engine"), t4.get("note", ""))
     b.call("scatter_reeds", {"name": "Reeds", "shore": "near", "count": 25, "seed": 9,
                              "color": [0.20, 0.32, 0.10], "height": [0.5, 1.0]})

@@ -194,3 +194,20 @@ def test_hdri_world_saturation_grade(scene, tmp_path):
         "nt=bpy.data.worlds['World'].node_tree\n"
         "result=sum(1 for n in nt.nodes if n.type=='HUE_SAT')")})
     assert res2["result"] == 0
+
+
+def test_hybrid_crown_granular_mass(scene):
+    b = scene
+    b.call("scatter_trees", {"name": "Hyb", "region": [0, 0, 2, 2], "count": 1, "seed": 7,
+                             "engine": "mtree", "canopy_detail": "solid", "max_blobs": 40,
+                             "leaf_image": os.path.join(os.path.dirname(__file__), "..", "examples",
+                                                        "assets", "leaf_sprite.png")})
+    res = b.call("exec_python", {"code": (
+        "blobs=[o for o in bpy.data.objects if o.name.startswith('Hyb_00_Canopy')]\n"
+        "cards=[o for o in bpy.data.objects if o.name.startswith('Hyb_00_Shell')]\n"
+        "ico=bpy.data.meshes.get('CanopyBlobMesh')\n"
+        "result={'blobs': len(blobs), 'cards': len(cards), 'lumpy': bool(ico and ico.get('lumpy')),\n"
+        "'blob_xy': round(blobs[0].scale.x,3) if blobs else 0}")})
+    r = res["result"]
+    assert r["blobs"] > 0 and r["lumpy"]
+    assert r["cards"] >= r["blobs"]  # doubled rim cards cover the shrunk interior blobs
