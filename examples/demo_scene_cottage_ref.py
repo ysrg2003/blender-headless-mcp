@@ -32,8 +32,8 @@ def build(b: Bridge) -> str:
     b.call("new_scene", {"fps": 24, "frame_end": 1, "clear_color": [0.5, 0.65, 0.85]})
     b.call("render_settings", {"engine": "CYCLES", "samples": 8, "denoise": True})
     b.call("set_scene", {"width": W, "height": H})
-    b.call("set_hdri_world", {"image_path": os.path.join(ASSETS, "sky_partly_cloudy_1k.hdr"),
-                              "strength": 1.1, "saturation": 0.45, "value": 1.05})
+    b.call("set_hdri_world", {"image_path": os.path.join(ASSETS, "kloofendal_48d_partly_cloudy_puresky_1k.hdr"),
+                              "strength": 1.1, "saturation": 0.65, "value": 1.02})
     # meadow with the lake at +X (beside the cottage), far bank rising at x=30 for the far treeline
     b.call("build_terrain", {"shore_y": -0.5, "orientation": "x", "size_x": 80.0,
                              "y_min": -30.0, "y_max": 60.0, "land_height": 0.4, "bed_depth": -0.6,
@@ -87,7 +87,7 @@ def build(b: Bridge) -> str:
                                  "seed": 21, "height": [0.05, 0.17], "width": 0.009, "blades": 8, "waterline": 0.15,
                                  "avoid": path_avoid + [[-4.5, -2.0, 2.2]]})
     print("MeadowNear:", g.get("tufts"), "tufts")
-    g3 = b.call("scatter_grass", {"name": "ShoreGrass", "region": [-0.5, -18, 2.2, 0], "count": 3500,
+    g3 = b.call("scatter_grass", {"name": "ShoreGrass", "region": [-0.5, -18, 2.2, 0], "count": 5200,
                                   "seed": 23, "height": [0.06, 0.18], "waterline": 0.20})
     print("ShoreGrass:", g3.get("tufts"), "tufts")
     b.call("scatter_trees", {"name": "FarBankShrubs", "region": [22.5, -9, 33, 27], "count": 26,
@@ -100,7 +100,7 @@ def build(b: Bridge) -> str:
     # sunlit bank strip between water and treeline - the ref reads as dark undergrowth to the waterline  # shrub row: grass blades are px-sized at 40m
     g4 = b.call("scatter_grass", {"name": "FarBankGrass", "region": [22, -10, 34, 28], "count": 6000,
                                   "seed": 24, "height": [0.18, 0.45], "width": 0.02, "waterline": 0.15})  # bare far bank read as a pale strip
-    g2 = b.call("scatter_grass", {"name": "MeadowFar", "region": [-13, 2, -0.7, 27], "count": 5000,
+    g2 = b.call("scatter_grass", {"name": "MeadowFar", "region": [-13, 2, -0.7, 27], "count": 8000,
                                   "seed": 22, "height": [0.08, 0.22], "waterline": 0.15,
                                   "avoid": [[-4.5, -2.0, 3.2]]})
     print("MeadowFar:", g2.get("tufts"), "tufts")
