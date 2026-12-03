@@ -2399,8 +2399,8 @@ def scatter_reeds(name: str = "Reeds", shore: str = "both", count: int = 24, see
     if not p:
         raise ValueError("scatter_reeds needs a build_terrain terrain first (no terrain_params stored)")
     rnd = random.Random(seed)
-    hmin, hmax = height or [0.35, 0.8]
-    mat = _tex_material(f"{name}_Mat", None, color or [0.25, 0.30, 0.12], roughness=0.9)
+    hmin, hmax = height or [0.5, 1.1]
+    mat = _tex_material(f"{name}_Mat", None, color or [0.14, 0.19, 0.07], roughness=0.9)  # dark sedge green: pale sage reads plastic
     shore_y, land_h, bed, far = p["shore_y"], p["land_height"], p["bed_depth"], p["far_shore_y"]
     flh = p.get("far_land_height") or land_h
     sx = p.get("size_x", 70.0)
@@ -2436,15 +2436,15 @@ def scatter_reeds(name: str = "Reeds", shore: str = "both", count: int = 24, see
         reed_mesh = _prim_mesh_once("cone", "ReedMesh", vertices=6)
         if not reed_mesh.materials:
             reed_mesh.materials.append(mat)
-        for j in range(rnd.randint(3, 6)):
+        for j in range(rnd.randint(4, 8)):  # dense thin stalks: sparse fat cones read as agave
             h = rnd.uniform(hmin, hmax)
             co = bpy.data.objects.new(f"{name}_{i:02d}_{j}", reed_mesh)
             _scene().collection.objects.link(co)
-            co.location = (x + rnd.uniform(-0.15, 0.15), y + rnd.uniform(-0.15, 0.15),
+            co.location = (x + rnd.uniform(-0.2, 0.2), y + rnd.uniform(-0.2, 0.2),
                            water_z - 0.05 + h / 2)
-            co.scale = (0.02, 0.02, h / 2)
-            co.rotation_euler.x = rnd.uniform(-0.12, 0.12)
-            co.rotation_euler.y = rnd.uniform(-0.12, 0.12)
+            co.scale = (0.008, 0.008, h / 2)  # reeds are THIN verticals; thick spikes are the tell
+            co.rotation_euler.x = rnd.uniform(-0.2, 0.2)
+            co.rotation_euler.y = rnd.uniform(-0.2, 0.2)
             made.append(co.name)
     return {"reeds": made, "count": len(made)}
 

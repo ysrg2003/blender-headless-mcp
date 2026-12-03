@@ -95,7 +95,7 @@ def build(b: Bridge) -> str:
                                   "avoid": [[-4.5, -2.0, 3.2]]})
     print("MeadowFar:", g2.get("tufts"), "tufts")
     b.call("scatter_flowers", {"name": "FlowersL", "region": [-8, -14, -1.6, 0], "count": 140, "seed": 12, "height": [0.16, 0.34]})
-    b.call("scatter_flowers", {"name": "FlowersR", "region": [0.2, -13, 1.6, -2], "count": 100, "seed": 13, "height": [0.14, 0.30]})
+    b.call("scatter_flowers", {"name": "FlowersR", "region": [-0.2, -13, 1.5, -1], "count": 90, "seed": 13, "height": [0.14, 0.30]})
     b.call("scatter_reeds", {"name": "Reeds", "shore": "near", "count": 30, "seed": 15})  # ref: tall reeds on the near shore
     # layered green forested ridges
     b.call("build_mountains", {"y": 95.0, "span": 240.0, "count": 12, "seed": 8, "rows": 3,
