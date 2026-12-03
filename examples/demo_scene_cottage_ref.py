@@ -100,8 +100,8 @@ def build(b: Bridge) -> str:
     # layered green forested ridges
     b.call("build_mountains", {"y": 95.0, "span": 240.0, "count": 12, "seed": 8, "rows": 3,
                                "front_clear_y": 55.0,
-                               "height": [18.0, 26.0], "color": [0.09, 0.15, 0.13],
-                               "haze": [0.45, 0.55, 0.52], "shape": "hill"})  # stronger aerial haze: the near hill read as flat plastic)
+                               "height": [18.0, 26.0], "color": [0.07, 0.13, 0.16],
+                               "haze": [0.38, 0.48, 0.55], "shape": "hill"})  # bluer aerial haze, closer to the reference ridges)
     cam = b.call("add_camera", {"name": "Cam", "lens": 28.0})
     name = cam.get("camera", cam.get("name", "Cam"))
     b.call("set_active_camera", {"name": name})

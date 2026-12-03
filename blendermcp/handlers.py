@@ -2108,7 +2108,8 @@ def _attach_canopy(mesh_obj, parent, name: str, seed: int, max_blobs: int = 60, 
     for i, a in enumerate(anchors):  # caller-sized: dense enough that blobs merge into one crown mass
         if i % 4 == 3:  # every 4th blob fills the crown INTERIOR, the rest skin the shell - a shell-only
             a = a.lerp(Vector((cx, cy, cz)), 0.55)  # crown has see-through gaps that read as lollipop
-        r = rnd.uniform(0.85, 1.25) * spread  # deep overlap: neighbours merge into one lumpy mass
+        r = rnd.uniform(0.65, 1.45) * spread  # deep overlap + WIDE size variety: uniform-size blobs
+        # tile into a polka-dot rhythm no amount of overlap hides
         b = bpy.data.objects.new(f"{name}_Canopy{i}", ico)
         _scene().collection.objects.link(b)
         b.location = (a.x, a.y, a.z + r * 0.25)
@@ -2787,7 +2788,8 @@ def build_mountains(name: str = "Mountains", y: float = 48.0, span: float = 90.0
     rnd = random.Random(seed)
     made = []
     for row in range(max(1, rows)):
-        fade = row * 0.35
+        fade = 0.12 + row * 0.35  # aerial perspective starts at row 0 too: an unfaded front ridge
+        # sits closer than the atmosphere it lives in
         rc = [c + (hz[i] - c) * min(fade, 0.75) for i, c in enumerate(base)]
         mat = _ridge_material(f"{name}_Mat{row}", rc)
         yy = y + row * 9.0
